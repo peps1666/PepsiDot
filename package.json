@@ -1,0 +1,62 @@
+{
+  "name": "pepsidot",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@9.15.4",
+  "engines": {
+    "node": ">=22.16"
+  },
+  "bin": {
+    "pepsidot": "./dist/apps/cli/index.js"
+  },
+  "scripts": {
+    "build": "turbo run build:gateway build:web",
+    "build:gateway": "tsc",
+    "build:web": "vite build apps/web",
+    "test": "pnpm build && vitest run",
+    "start": "node dist/apps/cli/index.js start",
+    "chat": "node dist/apps/cli/index.js chat"
+  },
+  "dependencies": {
+    "@ai-sdk/anthropic": "2",
+    "@ai-sdk/google": "2",
+    "@ai-sdk/openai": "2",
+    "@ai-sdk/openai-compatible": "1",
+    "@hono/node-server": "2.1.11",
+    "@larksuiteoapi/node-sdk": "^1.77.0",
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "ai": "5",
+    "better-sqlite3": "^13.2.0",
+    "croner": "9",
+    "diff": "8.0.4",
+    "drizzle-orm": "^0.45.4",
+    "grammy": "^1.48.0",
+    "hono": "4.13.23",
+    "playwright": "1.65.2",
+    "react": "19.2.8",
+    "react-dom": "19.2.8",
+    "sqlite-vec": "^0.1.9",
+    "tar": "7",
+    "ws": "8.23.1",
+    "yaml": "2.9.1",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.65.2",
+    "@types/better-sqlite3": "^9.6.0",
+    "@types/node": "^24",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "@types/ws": "^8",
+    "turbo": "2",
+    "typescript": "5.9.3",
+    "vite": "7.3.6",
+    "vitest": "3"
+  },
+  "pnpm": {
+    "overrides": {
+      "undici": "^6.29.1"
+    }
+  }
+}

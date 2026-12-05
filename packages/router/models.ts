@@ -1,0 +1,172 @@
+import { createOpenAI } from '@ai-sdk/openai';
+import { createAnthropic } from '@ai-sdk/anthropic';
+import { createGoogleGenerativeAI } from '@ai-sdk/google';
+import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
+import { jsonSchema, streamText, tool, type LanguageModel, type ModelMessage } from 'ai';
+import type { Config } from '../shared/config.js';
+import type { Message, Slot, ToolCall } from '../shared/protocol.js';
+import { OutboundNetworkAuditor, type Scope } from './network.js';
+import { BudgetError, type BudgetLedger } from './budget.js';
+import { PiiVault, higherPrivacy } from './pii.js';
+
+export type ToolSpec = { description: string; schema: Record<string, unknown> };
+export type Generation = {
+  messages: Message[];
+  tools: Record<string, ToolSpec>;
+  signal: AbortSignal;
+  onText: (text: string) => void;
+  maxOutputTokens?: number;
+  purpose?: 'summary';
+};
+export interface ModelRouter {
+  generate(scope: Scope, request: Generation): Promise<{ text: string; calls: ToolCall[] }>;
+}
+type ModelChoice = NonNullable<Config['slots']['main']>['primary'];
+
+function modelMessages(messages: Message[]): ModelMessage[] {
+  const mapped: ModelMessage[] = [];
+  for (const message of messages) {
+    if (message.role === 'assistant') {
+      mapped.push({ role: 'assistant', content: [
+        ...(message.text ? [{ type: 'text' as const, text: message.text }] : []),
+        ...(message.calls ?? []).map(call => ({
+          type: 'tool-call' as const, toolCallId: call.id, toolName: call.name, input: call.input,
+        })),
+      ] });
+    } else if (message.role === 'tool') {
+      const part = { type: 'tool-result' as const, toolCallId: message.call.id,
+        toolName: message.call.name, output: { type: 'text' as const, value: message.text } };
+      const previous = mapped.at(-1);
+      if (previous?.role === 'tool') previous.content.push(part);
+      else mapped.push({ role: 'tool', content: [part] });
+    } else {
+      mapped.push({ role: message.role, content: message.text });
+    }
+  }
+  return mapped;
+}
+
+export class SdkModelRouter implements ModelRouter {
+  private ollamaOrigin: string;
+  private verified = new WeakMap<Scope, Set<string>>();
+
+  constructor(private config: Config, private network: OutboundNetworkAuditor, private ledger?: BudgetLedger) {
+    const url = new URL(config.ollama.url);
+    if (url.hostname === 'localhost') url.hostname = '127.0.0.1';
+    this.ollamaOrigin = url.origin;
+  }
+
+  private async model(scope: Scope, candidate: ModelChoice, signal: AbortSignal, purpose?: Generation['purpose']): Promise<LanguageModel> {
+    if (candidate.provider === 'ollama') {
+      const localFetch = this.network.for(scope, purpose === 'summary' ? 'ollama_summary' : 'ollama', this.ollamaOrigin);
+      const models = this.verified.get(scope) ?? new Set<string>();
+      if (!models.has(candidate.model)) {
+        const response = await localFetch(this.ollamaOrigin + '/api/show', {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ model: candidate.model }),
+          signal: AbortSignal.any([signal, AbortSignal.timeout(5_000)]),
+        });
+        const model = response.ok ? await response.json() as Record<string, unknown> : undefined;
+        if (!model?.model_info || model.remote_host || model.remote_model) {
+          throw new Error('Ollama 未提供可用的本地模型');
+        }
+        models.add(candidate.model);
+        this.verified.set(scope, models);
+      }
+      return createOpenAICompatible({
+        name: 'ollama', baseURL: this.ollamaOrigin + '/v1', fetch: localFetch,
+      }).chatModel(candidate.model);
+    }
+    const cloud = candidate;
+    const apiKey = process.env[cloud.key_env];
+    if (!apiKey) throw new Error(`缺少模型环境变量 ${cloud.key_env}`);
+    const options = { apiKey, fetch: this.network.for(scope, purpose === 'summary' ? 'cloud_summary' : 'cloud_llm') };
+    switch (cloud.provider) {
+      case 'openai': return createOpenAI(options).chat(cloud.model);
+      case 'anthropic': return createAnthropic(options)(cloud.model);
+      case 'gemini': return createGoogleGenerativeAI(options)(cloud.model);
+      case 'deepseek': return createOpenAICompatible({
+        ...options, name: 'deepseek', baseURL: 'https://api.deepseek.com/v1',
+      }).chatModel(cloud.model);
+    }
+  }
+
+  async generate(scope: Scope, request: Generation) {
+    const vault = scope.vault ?? new PiiVault();
+    const masked = vault.transform(request.messages);
+    if (vault.sensitive) scope.privacy = higherPrivacy(scope.privacy, 'SENSITIVE');
+    const slot: Slot = scope.privacy === 'STRICT_LOCAL' ? 'private' : request.purpose === 'summary' ? 'fast' : scope.slot ?? 'main';
+    const local = { provider: 'ollama', model: this.config.ollama.model } as const;
+    const chosen = this.config.slots[slot] ?? (slot !== 'private' ? this.config.slots.main : undefined);
+    const preferred = chosen ? [chosen.primary, ...chosen.fallback] :
+      slot !== 'private' && this.config.cloud ? [this.config.cloud] : [];
+    const candidates = [...preferred, local].filter((entry, i, all) =>
+      (!(scope.privacy === 'STRICT_LOCAL' || scope.localOnly) || entry.provider === 'ollama') &&
+      all.findIndex(value => value.provider === entry.provider && value.model === entry.model) === i);
+    let denied: BudgetError | undefined;
+    let last: ModelChoice | undefined;
+    const maxOutput = request.maxOutputTokens ?? 2048;
+    for (const candidate of candidates) {
+      request.signal.throwIfAborted();
+      last = candidate;
+      const isLocal = candidate.provider === 'ollama';
+      const price = isLocal ? undefined : this.config.pricing[`${candidate.provider}:${candidate.model}`] ?? this.config.pricing[candidate.model];
+      const messages = isLocal ? request.messages : masked;
+      let hold: Awaited<ReturnType<BudgetLedger['reserve']>> | undefined;
+      let started = false;
+      let visible = false;
+      try {
+        const model = await this.model(scope, candidate, request.signal, request.purpose);
+        hold = await this.ledger?.reserve({ turn: scope.turn, slot, priority: scope.priority ?? 'P0', provider: candidate.provider,
+          model: candidate.model, price, estimatedInput: Buffer.byteLength(JSON.stringify([messages,request.tools])),
+          maxOutput, signal: request.signal });
+        const tools = Object.fromEntries(Object.entries(request.tools).map(([name, spec]) =>
+          [name, tool({ description: spec.description, inputSchema: jsonSchema(spec.schema) })]));
+        scope.trace?.({ slot, provider: candidate.provider, model: candidate.model, messages: masked });
+        started = true;
+        const result = streamText({
+          model,
+          system: messages.filter(message => message.role === 'system').map(message => message.text).join('\n\n'),
+          messages: modelMessages(messages.filter(message => message.role !== 'system')), tools,
+          abortSignal: AbortSignal.any([request.signal, AbortSignal.timeout(180_000)]),
+          maxRetries: 0, maxOutputTokens: maxOutput, onError: () => {},
+        });
+        let text = '';
+        const calls: ToolCall[] = [];
+        for await (const event of result.fullStream) {
+          request.signal.throwIfAborted();
+          if (event.type === 'error') throw event.error;
+          if (event.type === 'abort') throw new Error('模型流已中断');
+          if (event.type === 'text-delta') {
+            visible = true;
+            text += event.text;
+            request.onText(event.text);
+          }
+          if (event.type === 'tool-call') {
+            calls.push({ id: event.toolCallId, name: event.toolName, input: event.input });
+          }
+        }
+        request.signal.throwIfAborted();
+        if (hold) {
+          const usage = await result.usage;
+          const usd = this.ledger!.settle(hold, price, usage.inputTokens !== undefined && usage.outputTokens !== undefined ?
+            { input: usage.inputTokens, output: usage.outputTokens, cached: usage.cachedInputTokens ?? 0 } : undefined);
+          scope.onUsage?.(usd);
+        }
+        return { text, calls };
+      } catch (error) {
+        if (hold && started) scope.onUsage?.(this.ledger!.settle(hold, price));
+        else if (hold) this.ledger!.release(hold.id);
+        request.signal.throwIfAborted();
+        if (error instanceof BudgetError) {
+          denied = error;
+          scope.trace?.({ slot, provider: candidate.provider, model: candidate.model, messages: [], attempt: error.message });
+        }
+        if (visible) break;
+      }
+    }
+    if (denied) throw new BudgetError(denied.message + '，本地接管不可用');
+    if (last?.provider === 'ollama') throw new Error(`本地 Ollama 请求失败。请启动 Ollama 并确认已安装本机模型 ${last.model}。`);
+    throw new Error('云模型请求失败。请检查模型配置、密钥和网络连接。');
+  }
+}

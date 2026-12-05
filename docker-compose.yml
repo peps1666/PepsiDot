@@ -1,0 +1,7 @@
+services:
+  pepsidot:
+    build: .
+    network_mode: host
+    restart: unless-stopped
+    volumes:
+      - "${PEPSIDOT_DATA_DIR:-${HOME:-${USERPROFILE:-.}}/.pepsidot}:/data"

@@ -1,0 +1,191 @@
+import Database from 'better-sqlite3';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
+import { sql } from 'drizzle-orm';
+import { randomUUID } from 'node:crypto';
+import type { ApprovalItem, Event, Message, Mutation, Privacy, Ticket } from '../shared/protocol.js';
+import { migrateV2 } from './migration.js';
+import { migrateV3 } from './migration-v3.js';
+import { migrateV4 } from './migration-v4.js';
+
+export class Store {
+  readonly db: Database.Database;
+
+  constructor(path: string) {
+    this.db = new Database(path);
+    this.db.pragma('journal_mode = WAL');
+    this.db.pragma('synchronous = FULL');
+    this.db.pragma('foreign_keys = ON');
+    this.db.pragma('busy_timeout = 5000');
+    const version = this.db.pragma('user_version', { simple: true });
+    if (version === 4) return;
+    if (![0, 1, 2, 3].includes(Number(version))) {
+      this.db.close();
+      throw new Error('数据格式版本超出当前网关支持范围');
+    }
+    const statements = `
+      CREATE TABLE IF NOT EXISTS turns (
+        id TEXT PRIMARY KEY, session TEXT NOT NULL, status TEXT NOT NULL, privacy TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS transcript (
+        seq INTEGER PRIMARY KEY, turn TEXT NOT NULL REFERENCES turns(id),
+        kind TEXT NOT NULL, body TEXT NOT NULL, privacy TEXT NOT NULL,
+        at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+      );
+      CREATE INDEX IF NOT EXISTS turns_session ON turns(session);
+      CREATE TABLE IF NOT EXISTS workspace_mutations (
+        id TEXT PRIMARY KEY, turn TEXT NOT NULL REFERENCES turns(id),
+        path TEXT NOT NULL, beforeHash TEXT, afterHash TEXT NOT NULL, diff TEXT NOT NULL,
+        status TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS approval_tickets (
+        id TEXT PRIMARY KEY, turn TEXT NOT NULL REFERENCES turns(id)
+      );
+      CREATE TABLE IF NOT EXISTS approval_items (
+        id TEXT PRIMARY KEY, ticket TEXT NOT NULL REFERENCES approval_tickets(id),
+        name TEXT NOT NULL, input TEXT NOT NULL, hash TEXT NOT NULL, status TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS outbound_audit (
+        seq INTEGER PRIMARY KEY, turn TEXT, kind TEXT NOT NULL, host TEXT NOT NULL,
+        privacy TEXT NOT NULL, publicBytes INTEGER NOT NULL, blocked INTEGER NOT NULL
+      );
+      PRAGMA user_version = 1;
+    `.split(';').map(statement => statement.trim()).filter(Boolean);
+    try {
+      if (version === 0) drizzle(this.db).transaction(tx => {
+        for (const statement of statements) tx.run(sql.raw(statement));
+      });
+      if (Number(version) < 2) migrateV2(this.db);
+      if (Number(version) < 3) migrateV3(this.db);
+      migrateV4(this.db);
+    } catch (error) {
+      this.db.close();
+      throw error;
+    }
+  }
+
+  transaction<T>(run: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = run();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  recover() {
+    this.transaction(() => {
+      this.db.exec(`
+        UPDATE approval_items SET status = 'PENDING_VERIFICATION' WHERE status = 'DISPATCHING';
+        UPDATE approval_items SET status = 'DENIED' WHERE status IN ('PENDING','APPROVED');
+        UPDATE turns SET extract_status = 'pending' WHERE extract_status = 'processing';
+        UPDATE job_runs SET outcome = 'failed',finished_at = unixepoch()*1000 WHERE outcome = 'running';
+      `);
+      const released = this.db.prepare("UPDATE usage_ledger SET status='released' WHERE status='reserved'").run().changes;
+      if (released) console.warn(`PepsiDot 重启释放 ${released} 笔未完成的预算冻结`);
+      const interrupted = this.db.prepare<[], { id: string }>("SELECT id FROM turns WHERE status = 'running'").all();
+      for (const { id } of interrupted) this.finish(String(id), 'interrupted');
+    });
+  }
+
+  begin(session: string, privacy: Privacy) {
+    const id = randomUUID();
+    this.db.prepare("INSERT INTO turns(id,session,status,privacy) VALUES (?, ?, 'running', ?)").run(id, session, privacy);
+    return id;
+  }
+
+  privacy(session: string): Privacy {
+    return this.db.prepare<[string], { privacy: Privacy }>("SELECT privacy FROM turns WHERE session = ? AND status = 'running' LIMIT 1")
+      .get(session)?.privacy ?? 'PUBLIC';
+  }
+
+  taint(turn: string, privacy: Privacy = 'STRICT_LOCAL') {
+    this.transaction(() => {
+      this.db.prepare('UPDATE turns SET privacy = ? WHERE id = ?').run(privacy, turn);
+      this.db.prepare('UPDATE transcript SET privacy = ? WHERE turn = ?').run(privacy, turn);
+    });
+  }
+
+  append(turn: string, kind: 'event' | 'message', body: Message | Event) {
+    this.db.prepare('INSERT INTO transcript (turn, kind, body, privacy) SELECT id, ?, ?, privacy FROM turns WHERE id = ?')
+      .run(kind, JSON.stringify(body), turn);
+  }
+
+  messages(session: string, privacy: Privacy = 'PUBLIC'): Message[] {
+    return this.db.prepare<[string, Privacy], { body: string }>(`
+      SELECT tr.body FROM transcript tr JOIN turns t ON t.id = tr.turn
+      WHERE t.session = ? AND t.status = 'finished' AND tr.kind = 'message'
+        AND (? = 'STRICT_LOCAL' OR t.privacy <> 'STRICT_LOCAL') ORDER BY tr.seq
+    `).all(session, privacy).map(row => JSON.parse(String(row.body)));
+  }
+
+  events(session: string, query = ''): Event[] {
+    return this.db.prepare<[string, string], { body: string }>(`
+      SELECT tr.body FROM transcript tr JOIN turns t ON t.id = tr.turn
+      WHERE t.session = ? AND tr.kind = 'event' AND instr(tr.body, ?) > 0 ORDER BY tr.seq
+    `).all(session, query).map(row => JSON.parse(String(row.body)));
+  }
+
+  transcript(session: string, query = '') {
+    return this.db.prepare<[string, string], { turn: string; kind: string; privacy: Privacy; at: string; body: string }>(`
+      SELECT tr.turn, tr.kind, tr.privacy, tr.at, tr.body FROM transcript tr JOIN turns t ON t.id = tr.turn
+      WHERE t.session = ? AND instr(tr.body, ?) > 0 ORDER BY tr.seq
+    `).all(session, query).map(row => ({ ...row, body: JSON.parse(row.body) }));
+  }
+
+  finish(turn: string, status: Extract<Event, { type: 'done' }>['status'], extract = true) {
+    const event = { type: 'done', turn, status } as const;
+    this.db.transaction(() => {
+      this.db.prepare('UPDATE turns SET status = ?, extract_status = ? WHERE id = ?')
+        .run(status, status === 'finished' && extract ? 'pending' : 'skipped', turn);
+      this.append(turn, 'event', event);
+    })();
+    return event;
+  }
+
+  mutation(id: string): Mutation | undefined {
+    return this.db.prepare(`
+      SELECT id, path, beforeHash, afterHash, diff, status FROM workspace_mutations WHERE id = ?
+    `).get(id) as Mutation | undefined;
+  }
+
+  mutations(session: string): Mutation[] {
+    return this.db.prepare(`
+      SELECT m.id, m.path, m.beforeHash, m.afterHash, m.diff, m.status FROM workspace_mutations m
+      JOIN turns t ON t.id = m.turn WHERE t.session = ? ORDER BY m.rowid
+    `).all(session) as Mutation[];
+  }
+
+  saveMutation(turn: string, mutation: Mutation) {
+    this.db.prepare('INSERT INTO workspace_mutations VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(mutation.id, turn, mutation.path, mutation.beforeHash, mutation.afterHash, mutation.diff, mutation.status);
+  }
+
+  mutationStatus(id: string, status: Mutation['status']) {
+    this.db.prepare('UPDATE workspace_mutations SET status = ? WHERE id = ?').run(status, id);
+  }
+
+  ticket(id: string): Ticket | undefined {
+    const row = this.db.prepare<[string], { turn: string; expires_at: number }>('SELECT turn, expires_at FROM approval_tickets WHERE id = ?').get(id);
+    if (!row) return;
+    const items = this.db.prepare<[string], Omit<ApprovalItem, 'input'> & { input: string }>(
+      'SELECT id, name, input, hash, status, idempotency_key AS idempotencyKey, result_summary AS resultSummary FROM approval_items WHERE ticket = ? ORDER BY rowid',
+    )
+      .all(id).map(item => ({ ...item, input: JSON.parse(String(item.input)) }) as ApprovalItem);
+    return { id, turn: row.turn, expiresAt: row.expires_at, items };
+  }
+
+  tickets(session: string): Ticket[] {
+    return this.db.prepare<[string], { id: string }>(
+      'SELECT a.id FROM approval_tickets a JOIN turns t ON t.id = a.turn WHERE t.session = ? ORDER BY a.rowid',
+    )
+      .all(session).map(row => this.ticket(String(row.id))!);
+  }
+
+  audit(turn: string | undefined, kind: string, host: string, privacy: Privacy, publicBytes: number, blocked: boolean, mode?: string) {
+    this.db.prepare('INSERT INTO outbound_audit (turn, kind, host, privacy, publicBytes, blocked, egress_mode) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(turn ?? null, kind, host, privacy, publicBytes, Number(blocked), mode ?? null);
+  }
+}

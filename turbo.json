@@ -1,0 +1,7 @@
+{
+  "$schema": "https://turbo.build/schema.json",
+  "tasks": {
+    "//#build:gateway": { "outputs": ["dist/**"] },
+    "//#build:web": { "outputs": ["apps/web/dist/**"] }
+  }
+}
