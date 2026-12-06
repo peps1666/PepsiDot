@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
 import { Icon } from './icons.js';
 
 export type Api = (path: string, method?: string, payload?: object) => Promise<any>;
@@ -50,6 +50,54 @@ const jobStates: Record<string, { label: string; tone: string }> = {
 };
 
 const money = (usd: number) => '$' + usd.toFixed(4);
+
+function LocalNotice({ text, createdAt }: { text: string; createdAt: number }) {
+  const [firstLine, ...lines] = text.trim().split(/\r?\n/);
+  const title = firstLine.replace(/^#{1,6}\s+|\*\*|__/g, '');
+  const body = title.length > 90 ? text.trim() : lines.join('\n').trim();
+  const date = new Date(createdAt);
+  const bodyId = useId();
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const paragraph = useRef<HTMLParagraphElement>(null);
+  const [expanded, setExpanded] = useState(false);
+  const [fullHeight, setFullHeight] = useState(0);
+  const [hasPreview, setHasPreview] = useState(false);
+
+  useLayoutEffect(() => {
+    const element = paragraph.current;
+    if (!element) return;
+    const measure = () => {
+      const height = element.getBoundingClientRect().height;
+      const lineHeight = parseFloat(getComputedStyle(element).lineHeight);
+      setFullHeight(height);
+      setHasPreview(height > lineHeight * 4 + 1);
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [body]);
+
+  return <li className="local-notice">
+    <header>
+      <strong>{title.length > 90 ? title.slice(0, 56) + '…' : title}</strong>
+      <time dateTime={date.toISOString()}>{date.toLocaleString('zh-CN')}</time>
+    </header>
+    {body && <div className="local-notice-content" data-preview={hasPreview} data-expanded={expanded}>
+      <div id={bodyId} ref={bodyRef} className="local-notice-body" role="region" aria-label="通知正文"
+        tabIndex={expanded ? 0 : undefined} style={expanded ? { maxHeight: `min(${fullHeight}px, 22rem, 50dvh)` } : undefined}>
+        <p ref={paragraph}>{body}</p>
+      </div>
+    </div>}
+    {body && hasPreview && <button className="btn-sm ghost local-notice-toggle" type="button" aria-controls={bodyId}
+      aria-expanded={expanded} onClick={() => {
+        if (expanded && bodyRef.current) bodyRef.current.scrollTop = 0;
+        setExpanded(!expanded);
+      }}>
+      {expanded ? '收起' : '展开全部'} <Icon name="chevron" />
+    </button>}
+  </li>;
+}
 
 export function SchedulePanel({ api }: { api: Api }) {
   const [jobs, setJobs] = useState<Job[]>([]);
@@ -300,9 +348,9 @@ export function SchedulePanel({ api }: { api: Api }) {
                       <small className="job-schedule">
                         <span>
                           <Icon name="clock" />
-                          {new Date(job.next_run_at).toLocaleString('zh-CN', { timeZone: job.timezone })} ·{' '}
-                          {job.timezone}
+                          <time>{new Date(job.next_run_at).toLocaleString('zh-CN', { timeZone: job.timezone })}</time>
                         </span>
+                        <span className="job-timezone">{job.timezone}</span>
                         <span>
                           {job.kind === 'cron' ? (
                             <code>{job.cron_expr}</code>
@@ -354,10 +402,7 @@ export function SchedulePanel({ api }: { api: Api }) {
             {notifications.length > 0 ? (
               <ul className="memory-list">
                 {notifications.map(item => (
-                  <li key={item.id}>
-                    <p>{item.text}</p>
-                    <small className="muted">{new Date(item.createdAt).toLocaleString('zh-CN')}</small>
-                  </li>
+                  <LocalNotice key={item.id} text={item.text} createdAt={item.createdAt} />
                 ))}
               </ul>
             ) : (
@@ -514,21 +559,21 @@ export function TracePanel({ api }: { api: Api }) {
                       setSelection({ turnId: trace.turn_id });
                     }}
                   >
-                    <span className={`icon-tile ${trace.privacy === 'PUBLIC' ? 'neutral' : 'vault'}`}>
-                      <Icon name={trace.privacy === 'PUBLIC' ? 'trace' : 'lock'} />
+                    <span className="trace-row-top">
+                      <span className={`icon-tile ${trace.privacy === 'PUBLIC' ? 'neutral' : 'vault'}`}>
+                        <Icon name={trace.privacy === 'PUBLIC' ? 'trace' : 'lock'} />
+                      </span>
+                      <strong title={trace.session === 'main' ? '主会话' : trace.session}>{trace.session === 'main' ? '主会话' : trace.session}</strong>
+                      <span className={`pill ${trace.privacy === 'PUBLIC' ? 'neutral' : 'vault'}`}>{trace.privacy}</span>
                     </span>
-                    <span className="trace-identity">
-                      <strong>{trace.session === 'main' ? '主会话' : trace.session}</strong>
+                    <span className="trace-row-meta">
                       <small>
                         {trace.slot} · {new Date(trace.created_at).toLocaleString('zh-CN')}
                       </small>
-                    </span>
-                    <span className="trace-badges">
-                      <span className={`pill ${trace.privacy === 'PUBLIC' ? 'neutral' : 'vault'}`}>
-                        {trace.privacy}
+                      <span className="trace-badges">
+                        <span className="pill green">{money(trace.total_usd)}</span>
+                        <span className="pill neutral">{trace.duration_ms} ms</span>
                       </span>
-                      <span className="pill green">{money(trace.total_usd)}</span>
-                      <span className="pill neutral">{trace.duration_ms} ms</span>
                     </span>
                   </button>
                 </li>

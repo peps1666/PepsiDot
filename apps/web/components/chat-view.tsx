@@ -5,6 +5,13 @@ import remarkGfm from 'remark-gfm';
 import type { Event, Mutation, Privacy, Ticket } from '../../../packages/shared/protocol.js';
 import { BrandMark, Icon, type IconName } from '../icons.js';
 
+export function scrollToTurn(id: string) {
+  document.getElementById('turn-' + id)?.scrollIntoView({
+    behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth',
+    block: 'start',
+  });
+}
+
 export const approvalStatuses = {
   PENDING: '待审批',
   APPROVED: '已批准',
@@ -273,7 +280,7 @@ export function ChatView({
   useEffect(() => {
     if (!highlightedTurn) return;
     follow.current = false;
-    document.getElementById('turn-' + highlightedTurn)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    scrollToTurn(highlightedTurn);
   }, [highlightedTurn]);
 
   return (
@@ -327,7 +334,7 @@ export function ChatView({
           </div>
         ) : (
           <div className="turns-container">
-            {onEarlier && <button type="button" disabled={loadingEarlier} onClick={() => {
+            {onEarlier && <button className="load-earlier" type="button" disabled={loadingEarlier} onClick={() => {
               follow.current = false;
               setLoadingEarlier(true);
               void onEarlier().finally(() => setLoadingEarlier(false));
@@ -468,7 +475,7 @@ export function ChatView({
                       ))}
                     {turn.status === undefined && (
                       <p className="turn-status">
-                        <span className="status-dot pulsing" />
+                        <span className="thinking-dots" aria-hidden="true"><i /><i /><i /></span>
                         处理中…
                       </p>
                     )}

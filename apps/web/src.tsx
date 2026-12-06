@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { Conflict, Event, MailNotification, Mutation, Privacy, SessionSummary, Ticket } from '../../packages/shared/protocol.js';
-import { approvalStatuses, approvalStatusTone, ChatView } from './components/chat-view.js';
+import { approvalStatuses, approvalStatusTone, ChatView, scrollToTurn } from './components/chat-view.js';
 import { HistoryRail } from './components/history-rail.js';
 import { Modal } from './components/modal.js';
 import { ProfileView, type ProfileName } from './components/profile-view.js';
@@ -183,6 +183,8 @@ function App() {
     const saved = localStorage.getItem('pepsidot-history-open');
     return saved === null ? matchMedia('(min-width: 1100px)').matches : saved === 'true';
   });
+  const railToggle = useRef<HTMLButtonElement>(null);
+  const railWrap = useRef<HTMLDivElement>(null);
   const draftTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const pendingDrafts = useRef(new Map<string, Promise<unknown>>());
   const [sessionDraft, setSessionDraft] = useState<string>();
@@ -225,8 +227,12 @@ function App() {
     }).catch(() => {});
   };
   const toggleRail = (open: boolean) => {
+    if (!open && railWrap.current?.contains(document.activeElement)) railToggle.current?.focus();
     setRail(open);
     localStorage.setItem('pepsidot-history-open', String(open));
+  };
+  const closeRailOnNarrowScreen = () => {
+    if (!matchMedia('(min-width: 1100px)').matches) toggleRail(false);
   };
   const newSession = () => {
     setSessionDraft('');
@@ -490,8 +496,8 @@ function App() {
     }
     if (activeSession.current !== sessionKey) return;
     setJump(id);
-    if (innerWidth < 1100) toggleRail(false);
-    if (jump === id) document.getElementById('turn-' + id)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    closeRailOnNarrowScreen();
+    if (jump === id) scrollToTurn(id);
   };
 
   const headerMeta: { title: string; subtitle: string; icon: IconName; tone?: 'vault' | 'neutral' } =
@@ -537,136 +543,138 @@ function App() {
           </div>
         </div>
 
-        <section className="nav-section" aria-label="会话列表">
-          <div className="nav-section-header">
-            <span className="nav-label">会话</span>
-          </div>
-          <div className="session-list">
-            {Array.of('main').map(key => {
-              const isPrivate = key.startsWith('private-');
-              const isActive = view.kind === 'chat' && sessionKey === key;
-              return (
-                <button
-                  key={key}
-                  type="button"
-                  className={`nav-item${isPrivate ? ' session-private' : ''}${isActive ? ' nav-active' : ''}`}
-                  onClick={() => switchSession(key)}
-                  title={key}
-                >
-                  <Icon name={isPrivate ? 'lock' : 'chat'} />
-                  <span className="nav-item-label">{key === 'main' ? '主会话' : key}</span>
-                </button>
-              );
-            })}
-          </div>
-          <button
-            type="button"
-            className="new-session-btn"
-            onClick={newSession}
-          >
-            <Icon name="plus" />
-            新建会话
-          </button>
-        </section>
-
-        <nav className="nav-section" aria-label="工作台工具">
-          <div className="nav-section-header">
-            <span className="nav-label">工作台</span>
-          </div>
-          <button type="button" className={`nav-item${view.kind === 'apps' ? ' nav-active' : ''}`}
-            onClick={() => { setView({kind:'apps'}); setMenuOpen(false); }}>
-            <Icon name="folder" /><span className="nav-item-label">已连接应用</span>
-          </button>
-          <button
-            type="button"
-            className={`nav-item${view.kind === 'memory' ? ' nav-active' : ''}`}
-            onClick={() => {
-              setView({ kind: 'memory' });
-              setMenuOpen(false);
-            }}
-          >
-            <Icon name="memory" />
-            <span className="nav-item-label">记忆宫殿</span>
-          </button>
-          <button
-            type="button"
-            className={`nav-item${view.kind === 'schedule' ? ' nav-active' : ''}`}
-            onClick={() => {
-              setView({ kind: 'schedule' });
-              setMenuOpen(false);
-            }}
-          >
-            <Icon name="clock" />
-            <span className="nav-item-label">定时任务</span>
-          </button>
-          <button
-            type="button"
-            className={`nav-item${view.kind === 'trace' ? ' nav-active' : ''}`}
-            onClick={() => {
-              setView({ kind: 'trace' });
-              setMenuOpen(false);
-            }}
-          >
-            <Icon name="trace" />
-            <span className="nav-item-label">Trace 与费用</span>
-          </button>
-        </nav>
-
-        <nav className="nav-section" aria-label="智能体画像">
-          <div className="nav-section-header">
-            <span className="nav-label">画像</span>
-          </div>
-          {(['SOUL.md', 'USER.md'] as const).map(name => (
+        <div className="sidebar-body">
+          <section className="nav-section" aria-label="会话列表">
+            <div className="nav-section-header">
+              <span className="nav-label">会话</span>
+            </div>
+            <div className="session-list">
+              {Array.of('main').map(key => {
+                const isPrivate = key.startsWith('private-');
+                const isActive = view.kind === 'chat' && sessionKey === key;
+                return (
+                  <button
+                    key={key}
+                    type="button"
+                    className={`nav-item${isPrivate ? ' session-private' : ''}${isActive ? ' nav-active' : ''}`}
+                    onClick={() => switchSession(key)}
+                    title={key}
+                  >
+                    <Icon name={isPrivate ? 'lock' : 'chat'} />
+                    <span className="nav-item-label">{key === 'main' ? '主会话' : key}</span>
+                  </button>
+                );
+              })}
+            </div>
             <button
-              key={name}
               type="button"
-              className={`nav-item${view.kind === 'profile' && view.name === name ? ' nav-active' : ''}`}
-              onClick={() => void openProfile(name)}
+              className="new-session-btn"
+              onClick={newSession}
             >
-              <Icon name={name === 'SOUL.md' ? 'file' : 'person'} />
-              <span className="nav-item-label">{name}</span>
+              <Icon name="plus" />
+              新建会话
             </button>
-          ))}
-        </nav>
+          </section>
 
-        <div className="side-bottom">
-          <div className="search-field">
-            <Icon name="search" />
-            <input
-              id="history"
-              aria-label="查找会话记录"
-              value={filter}
-              onChange={event => {
-                setFilter(event.target.value);
-                if (view.kind !== 'chat') setView({ kind: 'chat' });
+          <nav className="nav-section" aria-label="工作台工具">
+            <div className="nav-section-header">
+              <span className="nav-label">工作台</span>
+            </div>
+            <button type="button" className={`nav-item${view.kind === 'apps' ? ' nav-active' : ''}`}
+              onClick={() => { setView({kind:'apps'}); setMenuOpen(false); }}>
+              <Icon name="folder" /><span className="nav-item-label">已连接应用</span>
+            </button>
+            <button
+              type="button"
+              className={`nav-item${view.kind === 'memory' ? ' nav-active' : ''}`}
+              onClick={() => {
+                setView({ kind: 'memory' });
+                setMenuOpen(false);
               }}
-              placeholder="筛选当前会话…"
-            />
-            {filter && (
+            >
+              <Icon name="memory" />
+              <span className="nav-item-label">记忆宫殿</span>
+            </button>
+            <button
+              type="button"
+              className={`nav-item${view.kind === 'schedule' ? ' nav-active' : ''}`}
+              onClick={() => {
+                setView({ kind: 'schedule' });
+                setMenuOpen(false);
+              }}
+            >
+              <Icon name="clock" />
+              <span className="nav-item-label">定时任务</span>
+            </button>
+            <button
+              type="button"
+              className={`nav-item${view.kind === 'trace' ? ' nav-active' : ''}`}
+              onClick={() => {
+                setView({ kind: 'trace' });
+                setMenuOpen(false);
+              }}
+            >
+              <Icon name="trace" />
+              <span className="nav-item-label">Trace 与费用</span>
+            </button>
+          </nav>
+
+          <nav className="nav-section" aria-label="智能体画像">
+            <div className="nav-section-header">
+              <span className="nav-label">画像</span>
+            </div>
+            {(['SOUL.md', 'USER.md'] as const).map(name => (
               <button
+                key={name}
                 type="button"
-                className="icon-button"
-                aria-label="清除搜索"
-                onClick={() => setFilter('')}
+                className={`nav-item${view.kind === 'profile' && view.name === name ? ' nav-active' : ''}`}
+                onClick={() => void openProfile(name)}
               >
-                <Icon name="close" />
+                <Icon name={name === 'SOUL.md' ? 'file' : 'person'} />
+                <span className="nav-item-label">{name}</span>
               </button>
-            )}
-          </div>
-          <div className="side-footer-links">
-            <a className="btn-link transcript-link" href={session + '/transcript'} download>
-              <Icon name="download" />
-              导出会话记录
-            </a>
-          </div>
-          <div className="workspace-path" title={workspace || '等待连接'}>
-            <Icon name="folder" />
-            <code>{workspace || '等待连接'}</code>
+            ))}
+          </nav>
+
+          <div className="side-bottom">
+            <div className="search-field">
+              <Icon name="search" />
+              <input
+                id="history"
+                aria-label="查找会话记录"
+                value={filter}
+                onChange={event => {
+                  setFilter(event.target.value);
+                  if (view.kind !== 'chat') setView({ kind: 'chat' });
+                }}
+                placeholder="筛选当前会话…"
+              />
+              {filter && (
+                <button
+                  type="button"
+                  className="icon-button"
+                  aria-label="清除搜索"
+                  onClick={() => setFilter('')}
+                >
+                  <Icon name="close" />
+                </button>
+              )}
+            </div>
+            <div className="side-footer-links">
+              <a className="btn-link transcript-link" href={session + '/transcript'} download>
+                <Icon name="download" />
+                导出会话记录
+              </a>
+            </div>
+            <div className="workspace-path" title={workspace || '等待连接'}>
+              <Icon name="folder" />
+              <code>{workspace || '等待连接'}</code>
+            </div>
           </div>
         </div>
       </aside>
 
-      <main className="workspace">
+      <main className={view.kind === 'chat' ? 'workspace chat-with-history' : 'workspace'}>
         <header className="topbar">
           <div className="topbar-left">
             <button
@@ -686,7 +694,10 @@ function App() {
             </div>
           </div>
           <div className="topbar-right">
-            {view.kind === 'chat' && <button className="btn-sm ghost" type="button" aria-expanded={rail} onClick={() => toggleRail(!rail)}>对话记录</button>}
+            {view.kind === 'chat' && <button ref={railToggle} className="btn-sm ghost history-toggle" type="button" aria-expanded={rail} aria-controls="history-panel" onClick={() => toggleRail(!rail)}>
+              <Icon name="panelRight" />
+              对话记录
+            </button>}
             {view.kind !== 'chat' && (
               <button type="button" className="btn-sm ghost" onClick={() => setView({ kind: 'chat' })}>
                 <Icon name="chat" />
@@ -712,55 +723,63 @@ function App() {
             <button type="button" onClick={() => setMailNotice(undefined)}>关闭提醒</button>
           </div>
         </div>}
-        {view.kind === 'chat' && (
-          <div className="chat-with-history">
-          <div className="chat-main-column">
-          {sessionMail && <details className="mail-context" open><summary>{sessionMail.title || sessionMail.subject}</summary>
-            <MailDetails digest={sessionMail} />
-          </details>}
-          <ChatView
-            key={sessionKey}
-            events={events}
-            highlightedTurn={jump}
-            onEarlier={cursor ? () => loadEarlier(cursor).catch(report) : undefined}
-            onRetry={turn => void api(session + '/retry','POST',{ turn }).catch(report)}
-            mutations={mutations}
-            tickets={tickets}
-            privacy={privacy}
-            privateLane={privateLane}
-            restricted={restricted}
-            connected={connected}
-            busy={busy}
-            strict={strict}
-            setStrict={setStrict}
-            draft={draft}
-            setDraft={updateDraft}
-            notice={notice}
-            filter={filter}
-            clearFilter={() => setFilter('')}
-            onSend={(event, action) => void send(event, action)}
-            onCancel={() => void api(session + '/cancel', 'POST').catch(report)}
-            onUndo={mutation => void undo(mutation)}
-            onReviewTicket={id => setTicketId(id)}
-            onResolveItem={resolveItem}
-          />
-          </div>
-          {rail && <><button className="history-backdrop" type="button" aria-label="关闭历史抽屉" onClick={() => toggleRail(false)} />
-            <HistoryRail api={api} active={sessionKey} revision={revision} onSelect={key => {
-              switchSession(key); if (innerWidth < 1100) toggleRail(false);
-            }} onNew={newSession} onClose={() => toggleRail(false)} onJump={jumpTo} onChange={refreshSessions} onPurge={purgeSession} />
-          </>}
-          </div>
-        )}
-        {view.kind === 'apps' && <AppsPanel api={api} revision={mailRevision} onFollow={followMail}
-          desktop={desktop} onDesktop={() => void toggleDesktop()} />}
+        <div className="workspace-view" key={view.kind === 'profile' ? view.name : view.kind}>
+          {view.kind === 'chat' && (
+            <div className="chat-main-column">
+              {sessionMail && <details className="mail-context" open>
+                <summary><Icon name="mail" /><strong>{sessionMail.title || sessionMail.subject}</strong><span className="disclosure"><Icon name="chevron" /></span></summary>
+                <div className="mail-context-body"><MailDetails digest={sessionMail} /></div>
+              </details>}
+              <ChatView
+                key={sessionKey}
+                events={events}
+                highlightedTurn={jump}
+                onEarlier={cursor ? () => loadEarlier(cursor).catch(report) : undefined}
+                onRetry={turn => void api(session + '/retry','POST',{ turn }).catch(report)}
+                mutations={mutations}
+                tickets={tickets}
+                privacy={privacy}
+                privateLane={privateLane}
+                restricted={restricted}
+                connected={connected}
+                busy={busy}
+                strict={strict}
+                setStrict={setStrict}
+                draft={draft}
+                setDraft={updateDraft}
+                notice={notice}
+                filter={filter}
+                clearFilter={() => setFilter('')}
+                onSend={(event, action) => void send(event, action)}
+                onCancel={() => void api(session + '/cancel', 'POST').catch(report)}
+                onUndo={mutation => void undo(mutation)}
+                onReviewTicket={id => setTicketId(id)}
+                onResolveItem={resolveItem}
+              />
+            </div>
+          )}
+          {view.kind === 'apps' && <AppsPanel api={api} revision={mailRevision} onFollow={followMail}
+            desktop={desktop} onDesktop={() => void toggleDesktop()} />}
+          {view.kind === 'memory' && <MemoryPanel api={api} />}
+          {view.kind === 'schedule' && <SchedulePanel api={api} />}
+          {view.kind === 'trace' && <TracePanel api={api} />}
+          {view.kind === 'profile' && (
+            <ProfileView name={view.name} initialText={profiles[view.name]} onSave={saveProfile} />
+          )}
+        </div>
         {view.kind !== 'chat' && notice && <p className="mail-toast" role="alert">{notice}</p>}
-        {view.kind === 'memory' && <MemoryPanel api={api} />}
-        {view.kind === 'schedule' && <SchedulePanel api={api} />}
-        {view.kind === 'trace' && <TracePanel api={api} />}
-        {view.kind === 'profile' && (
-          <ProfileView name={view.name} initialText={profiles[view.name]} onSave={saveProfile} />
-        )}
+        {view.kind === 'chat' && <>
+          <button className="history-backdrop" data-open={rail} inert={!rail} type="button" aria-label="关闭历史抽屉" onClick={() => {
+            toggleRail(false);
+            railToggle.current?.focus();
+          }} />
+          <div className="history-rail-wrap" id="history-panel" data-open={rail} inert={!rail} ref={railWrap}>
+            <HistoryRail api={api} open={rail} active={sessionKey} revision={revision} onSelect={key => {
+              switchSession(key);
+              closeRailOnNarrowScreen();
+            }} onNew={newSession} onClose={() => toggleRail(false)} onJump={jumpTo} onChange={refreshSessions} onPurge={purgeSession} />
+          </div>
+        </>}
       </main>
 
       {sessionDraft !== undefined && (
@@ -775,7 +794,7 @@ function App() {
                 switchSession(created.id);
                 setRevision(value => value + 1);
                 setSessionDraft(undefined);
-                if (innerWidth < 1100) toggleRail(false);
+                closeRailOnNarrowScreen();
               }).catch(report);
             }}
           >
