@@ -1,6 +1,6 @@
 # PepsiDot
 
-PepsiDot v1.1.0 是一个本地个人智能体。Web、CLI、飞书和 Telegram 可继续同一个主会话，使用工作区文件、长期记忆、定时任务和按需技能。
+PepsiDot v1.1.0 是一个本地优先的个人智能体。Web、CLI、飞书和 Telegram 可无缝继续同一会话，结合工作区安全改写与一键撤销、三档隐私隔离、混合长期记忆、定时调度、按需技能、已连接应用中心及 IMAP 邮箱实时监听，在本地与云端模型之间安全协同。
 
 ## 启动
 
@@ -15,6 +15,14 @@ pnpm start
 ```
 
 浏览器打开 [本地工作台](http://127.0.0.1:19280)。另开一个终端运行 `pnpm chat` 进入交互模式，或运行 `pnpm chat --strict "列出工作区文件"` 发送一条私密消息。输入 `/exit` 退出 CLI。
+
+常用运维命令（均可通过 `node dist/apps/cli/index.js <子命令>` 执行）：
+
+- `init` / `doctor`：交互式初始化配置与环境连通性自检
+- `daemon install | status | uninstall`：注册、查看或卸载系统登录自启守护进程
+- `backup export <file> --encrypt` / `backup restore <file>`：加密导出与跨机灾备恢复
+
+在支持主机网络的 Linux Docker 主机上，也可直接使用 `docker compose up -d --build` 启动容器（默认挂载 `~/.pepsidot` 至 `/data`，仅监听回环地址）。
 
 首次启动会在 `~/.pepsidot/` 创建配置、画像、数据和工作区。设置 `PEPSIDOT_HOME` 可以使用独立的数据目录。配置更改在网关重启后生效，`SOUL.md` 和 `USER.md` 则在下一轮对话自动读取。
 
@@ -34,7 +42,25 @@ privacy_rules:
   - "**/*.secret.md"
 ```
 
-可选添加 `cloud` 配置，指定 `provider`、`model` 和 `key_env`。支持 `openai`、`anthropic`、`gemini` 和 `deepseek`。凭证由对应环境变量读取。
+可选添加 `cloud` 配置，指定 `provider`、`model` 和 `key_env`（支持 `openai`、`anthropic`、`gemini` 和 `deepseek`，凭证由对应环境变量读取）。
+
+若使用 **Strata** 等本地 OpenAI 兼容推理服务（`v1.0.1` 起支持将本地对话与嵌入后端解耦），可配置 `local_llm` 与 `local_embedding`（未部署嵌入服务时可设 `provider: none`，直接回退到本地 CJK 2-gram 词法检索）：
+
+```yaml
+local_llm:
+  provider: openai_compatible
+  base_url: http://127.0.0.1:8080/v1
+  model: qwen
+
+local_embedding:
+  provider: none
+```
+
+## Web 工作台、历史续聊与已连接应用
+
+- **历史会话侧栏**：右侧栏持久化保存所有会话（主会话、`research` 专题、私密会话 `private-*`），支持关键词搜索、置顶、归档、按类型筛选与对话大纲跳转；关闭浏览器或重启网关后可无缝续聊。
+- **已连接应用中心**：在 Web 端切换至「已连接应用」面板，集中查看并一键探测本地模型、MCP 服务器、飞书/Telegram 渠道及邮箱账户的连接状态。
+- **受控浏览器与子智能体**：支持委派最多三个只读并行子任务（自动继承隐私水位），并可通过 Playwright 启动隔离浏览器处理公开网页，遇登录、支付或验证码时交由用户接管。
 
 ## 工作区与审批
 
@@ -97,6 +123,28 @@ webhooks:
 
 巡检清单写入 `HEARTBEAT.md`。DND 普通通知在免打扰结束后合并，有当天计划晨报时并入晨报。Webhook 使用 `POST /webhooks/inbox`，请求体为含 `event_id` 的 JSON。发送端用密钥对 `timestamp + "." + 原始请求体` 计算 HMAC-SHA256，将十六进制结果和 Unix 时间放入 `X-PepsiDot-Signature` 与 `X-PepsiDot-Timestamp`。远程转发仅映射 `/webhooks/*`。
 
+## IMAP 邮箱实时监听与有效摘要
+
+支持通过 `mail.accounts` 接入多个 IMAP 邮箱（支持密码/授权码 `password_env` 或 OAuth2 `access_token_env`），结合 IMAP IDLE 实时推送与定时轮询兜底、VIP 优先与发件人/关键词过滤，自动提炼邮件摘要与待办事项：
+
+```yaml
+mail:
+  accounts:
+    - id: work-mail
+      label: 工作邮箱
+      host: imap.qq.com
+      port: 993
+      tls: true
+      username: me@qq.com
+      password_env: PEPSIDOT_MAIL_WORK_PASS
+      folders: [INBOX]
+      privacy: STRICT_LOCAL
+      target_channel: all_im
+```
+
+- 在 Web 端「已连接应用 → 邮箱有效摘要」可按账户、紧急度与分类筛选摘要，开启桌面提醒横幅，或一键将邮件摘要转入对话跟进。
+- 隐私分级：`STANDARD` 对云端模型输入自动脱敏，`SENSITIVE` 在输入与存档中均保留脱敏值，`STRICT_LOCAL` 全程仅在本地模型生成与展示原始摘要（IM 端仅推送本地查看提示）。
+
 ## 技能、模型路由与费用
 
 五个种子技能会在首次启动时写入本地技能目录。模型按需加载技能全文。保存技能通过 L2 审批预览 Diff。MCP 工具超过 12 项时按服务器折叠。
@@ -124,7 +172,7 @@ budget:
 pnpm test
 ```
 
-测试包含 3 项基础探针与累计 28 项用例，包括 [一期 8 项](evals/v0.3/phase-one.test.ts)、[二期 10 项](evals/v0.6/phase-two.test.ts) 和 [三期 10 项](evals/v0.9/phase-three.test.ts)。Windows 浏览器用例默认使用已安装的 Edge。在 macOS 或 Linux 上，可先执行 `pnpm exec playwright install chromium`。也可用 `PEPSIDOT_BROWSER_CHANNEL` 指定已安装的浏览器渠道。
+测试包含 3 项基础探针、42 项黄金评测用例与 `v1.0.1` 兼容回归，覆盖 [一期 8 项](evals/v0.3/phase-one.test.ts)、[二期 10 项](evals/v0.6/phase-two.test.ts)、[三期 10 项](evals/v0.9/phase-three.test.ts)、[四期 6 项](evals/v1.0/phase-four.test.ts)、[4.5 期 8 项](evals/v1.1/phase-four-five.test.ts) 与 [Strata 兼容回归](evals/v1.0.1/strata.test.ts)。Windows 浏览器用例默认使用已安装的 Edge。在 macOS 或 Linux 上，可先执行 `pnpm exec playwright install chromium`。也可用 `PEPSIDOT_BROWSER_CHANNEL` 指定已安装的浏览器渠道。
 
 真实 Ollama 验收使用独立的合成文件与 SQLite 数据。编译后指定已安装的模型，再运行冒烟脚本。
 
