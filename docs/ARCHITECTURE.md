@@ -1,9 +1,9 @@
 # PepsiDot 技术路线与技术框架设计文档
 
-> **文档版本**：v1.4  
-> **适用范围**：PepsiDot 核心引擎、网关守护进程、渠道适配器与 Web 控制台  
-> **核心技术栈**：TypeScript 全栈同构 (Node.js 22 LTS) + Hono + Vercel AI SDK + MCP + SQLite (`sqlite-vec` + `FTS5`) + React  
-> **最后更新**：2026-12-05
+> **文档版本**：v1.6  
+> **适用范围**：PepsiDot 核心引擎、网关守护进程、渠道适配器、实时连接器与 Web 控制台  
+> **核心技术栈**：TypeScript 全栈同构 (Node.js 22 LTS) + Hono + Vercel AI SDK + MCP + SQLite (`sqlite-vec` + `FTS5`) + ImapFlow + React  
+> **最后更新**：2026-12-06
 
 ---
 
@@ -154,6 +154,7 @@ sequenceDiagram
 | **本地差异与快照** | **`diff` (jsdiff)** + **Node `crypto` SHA-256** | `7.x` | 计算标准 Unified Diff 供前端渲染，基于 SHA-256 内容寻址存储修改前文件快照以支撑 L1 撤销与冲突比对。 |
 | **本地 Embedding** | **Ollama (`nomic-embed-text` / `bge-m3`)** 或 **`@huggingface/transformers`** | ONNX 本地量化 | 默认零 API 成本本地向量化，确保含 `STRICT_LOCAL` 记忆建库与检索全程零公网请求。 |
 | **IM 渠道接入** | **`grammy`** (Telegram) + **`@larksuiteoapi/node-sdk`** (飞书) | 官方推荐版 | 飞书采用 **WebSocket 长连接模式（WSClient）**，Telegram 采用 Long Polling，家庭内网无需公网 IP 即可双向收发与卡片审批。 |
+| **实时邮箱监听 (`v1.1`)** | **`imapflow`** + **`mailparser`** | 纯 TS/JS 稳定版 | 零原生 C++ 编译依赖；原生支持 `IMAP IDLE` 长连接实时推送、`UIDVALIDITY` 校验、TLS 安全连接及多编码（UTF-8/GBK）MIME 正文解析，兼容 QQ / 163 / Gmail / Outlook / 企业邮箱。 |
 | **定时与任务调度** | **`croner`** + 自研持久化补偿器 | `9.x` | `croner` 负责在线内存触发，配合 SQLite 持久化调度水位线处理合盖休眠、跨天关机合并补发与断网退避重试。 |
 | **前端 Web 控制台** | **React 19** + **Vite** + **Tailwind CSS v4** + **shadcn/ui** + **Zustand** | 现代轻量栈 | 编译后静态产物直接由网关 Hono 进程内嵌托管（生产环境无需单独部署 Nginx）。 |
 | **日志、观测与测试** | **Pino** + **Vitest** + **Playwright** | - | Pino 结构化脱敏日志；Vitest 承载单元测试与 34 题黄金评测集自动化回归。 |
@@ -170,15 +171,16 @@ sequenceDiagram
 PepsiDot/
 ├── apps/
 │   ├── gateway/                 # 核心常驻守护进程入口（组装模块、调度补偿、托管静态 Web、出站网络审计）
-│   ├── web/                     # React 本地控制台前端（对话台、Diff 撤销器、记忆宫殿、审批中心、Trace 大盘）
+│   ├── web/                     # React 本地控制台前端（对话台、右侧历史栏、Diff 撤销器、记忆宫殿、已连接应用页、Trace 大盘）
 │   └── cli/                     # 命令行控制工具 (`pepsidot init | start | chat | daemon | doctor`)
 ├── packages/
 │   ├── shared/                  # 跨前后端共享的 Zod Schemas、消息协议、隐私与权限枚举、错误码
 │   ├── core/                    # 认知内核：AgentLoop 状态机、隐私污点水位追踪器、ContextBuilder、Compactor
 │   ├── router/                  # 混合模型路由器、STRICT_LOCAL 硬隔离门禁、预冻结预算账本、敏感实体掩码器
-│   ├── memory/                  # SQLite Schema、FTS5+sqlite-vec 混合检索、Markdown 同步器、记忆整合任务
+│   ├── memory/                  # SQLite Schema (v1~v5 迁移)、会话持久化、FTS5+sqlite-vec 混合检索、Markdown 同步器、记忆整合任务
 │   ├── tools/                   # 内置核心工具、L1 快照回滚账本、L2 子项级 ApprovalHub、MCP Host、SKILL 引擎
-│   └── channels/                # 渠道插件与出域脱敏守卫：ChannelEgressGate、Web、Telegram、Feishu
+│   ├── channels/                # 渠道插件与出域脱敏守卫：ChannelEgressGate、Web、Telegram、Feishu
+│   └── connectors/              # (v1.1) 已连接应用注册表 (ConnectorRegistry)、IMAP 实时邮箱监听与零工具摘要提取器
 ├── docs/                        # 项目核心文档 (PRD.md, ARCHITECTURE.md, ROADMAP.md)
 ├── evals/                       # 分阶段渐进累积的 Golden Eval Suite 自动化评测集 (8 -> 18 -> 28 -> 34 题)
 ├── scripts/                     # 跨平台守护进程安装脚本与真机灾备恢复校验脚本
@@ -515,9 +517,45 @@ flowchart TD
 
 #### 5.5.4 网关出站公网审计器（`OutboundNetworkAuditor`）
 在网关进程启动时统一收口封装 HTTP/HTTPS Agent 与 `fetch` 拦截层：
-- **本地回环白名单扩展**：允许 `kind ∈ {'ollama', 'ollama_summary', 'ollama_embed'}` 且目标为 `127.0.0.1` / `[::1]`（或显式配置的局域网私有 Ollama 节点）的请求通过并记公网字节 `0`。
+- **本地回环与私网白名单扩展（`v1.0.1`）**：允许 `kind ∈ {'ollama', 'ollama_summary', 'ollama_embed', 'local_llm', 'local_summary', 'local_embed'}` 且目标为 `127.0.0.1` / `[::1]`（或显式开启 `allow_private_lan: true` 后的 RFC1918 私有局域网端点，严格匹配配置 `origin` 且禁止重定向 `redirect: 'error'`）通过并记公网字节 `0`。
 - **渠道出站审计（`kind = 'channel_im'`）**：飞书/Telegram 业务消息与卡片发送统一记入 `outbound_audit`（记录 `turn`、`privacy`、`egress_mode` 与外发字节数），确保自动化测试可精准断言 `STRICT_LOCAL` 回合下非 `channel_im` 公网请求字节数为 `0`，且 `channel_im` 绝不含私密原文特征串或本地附件。
 - **硬阻断**：当上下文处于 `STRICT_LOCAL` 执行态时，除上述白名单外一切发往公网的 LLM/Embedding/Web/远程 MCP 连接直接在传输层抛错拦截并落盘审计。
+
+#### 5.5.5 通用本地推理后端适配规范（`v1.0.1`：Strata / OpenAI-Compatible 解耦设计）
+
+`v1.0.0` 原生将本地对话与向量强绑定于 Ollama 专属端点（`/api/show`、`/api/embed`、`/api/tags`）。为原生适配 **Strata（默认 `http://127.0.0.1:8080/v1`，专注千问等大型 MoE 生成推理且默认不内置 `/v1/embeddings`）** 以及 vLLM / llama.cpp / LM Studio 等本地引擎，`v1.0.1` 在完全向下兼容旧 `ollama` 配置的基础上，将**本地对话**与**本地向量**拆分为两个独立配置节：
+
+1. **`config.yaml` 新增结构（以 Strata 默认千问配置为例）**：
+
+```yaml
+# 1. 本地对话后端（替代或并存旧 ollama 节；private 槽位与预算硬上限兜底均优先读此节）
+local_llm:
+  provider: openai_compatible        # ollama | openai_compatible
+  base_url: http://127.0.0.1:8080/v1 # Strata 默认端口 8080；允许带 /v1 路径
+  model: qwen                        # 支持 strata / qwen 或含斜杠的 HuggingFace ID（如 Qwen/Qwen3-...）
+  api_key_env: STRATA_API_KEY        # 可选；Strata 本机默认免密，未配置时 SDK 传占位值 "not-needed"
+  allow_private_lan: false           # 默认仅限本机回环；设为 true 后仅允许配置好的 RFC1918 私网 IP
+
+# 2. 本地向量后端（与 local_llm 彻底解耦，解决 Strata 主进程无 /v1/embeddings 的问题）
+local_embedding:
+  provider: none                     # ollama | openai_compatible | none
+  # 方案 A（默认零依赖）：设为 none -> 跳过向量化，由 SQLite CJK 2-gram FTS5 零报错承担记忆与 Vault 检索
+  # 方案 B（搭配独立 Embedding 侧车如 llama-server）：
+  # provider: openai_compatible
+  # base_url: http://127.0.0.1:8081/v1
+  # model: bge-m3
+  # 方案 C（继续复用本机轻量 Ollama 跑向量）：
+  # provider: ollama
+  # url: http://127.0.0.1:11434
+  # model: nomic-embed-text
+```
+
+2. **5 个核心模块改造边界（完全复用现有 `@ai-sdk/openai-compatible` 与隐私审计链）**：
+   - **`packages/shared/config.ts`**：新增 `local_llm` 与 `local_embedding` Schema（未填写时自动从既有 `ollama` 节回退映射，100% 兼容旧配置）；放宽 `openai_compatible` 的 `base_url` 允许 `/v1` 路径及模型名允许 `/`；`slots.private.primary` 及各槽位 `modelChoice` 支持 `provider: 'local_openai'`（指向 `local_llm`）。
+   - **`packages/router/models.ts`**：对 `provider: 'local_openai'` 跳过 Ollama 专属 `POST /api/show`，改为探活 `GET <base_url>/models`（失败降级试探 `GET <origin>/health`），通过 `@ai-sdk/openai-compatible` 直连 `POST <base_url>/chat/completions`（完整保留千问 OpenAI 兼容 Tool Calling 与流式输出）；`BudgetLedger` 将 `local_openai` 同等视为免费本地模型（费用 `0`、不受付费硬上限阻断）。
+   - **`packages/router/embeddings.ts`**：按 `local_embedding.provider` 分发——`ollama` 保持 `/api/embed`；`openai_compatible` 走标准 `POST <base_url>/embeddings` 解析 `data[].embedding`；`none` 直接返回 `undefined` 让 `Memories` / `Vaults` 零报错平滑运行在 CJK 2-gram FTS5 模式（且 `rebuild()` 不再轮询刷错误日志）。
+   - **`packages/router/network.ts`**：`OutboundNetworkAuditor` 扩展 `local_llm` / `local_summary` / `local_embed` 审计类别，严格比对配置 `localOrigin`，回环/已授权私网地址在 `STRICT_LOCAL` 下放行并计公网字节 `0`。
+   - **`apps/cli/maintenance.ts`**：`pepsidot init` 支持选择本地引擎类型（`Strata / OpenAI 兼容` 或 `Ollama`）；`pepsidot doctor` 针对 `openai_compatible` 探测 `<origin>/health` 与 `<base_url>/models`，若 `local_embedding.provider === 'none'` 明确显示“向量已关闭，当前使用本地词法检索”。
 
 ---
 
@@ -720,6 +758,181 @@ CREATE TABLE approval_items (
 4. **断电未知回执防重发与 `PENDING_VERIFICATION` 人工消解闭环**：
    - 执行前落盘 WAL `exec_state = 'DISPATCHING'`（携带 `idempotency_key`），收到回执才改为 `SUCCEEDED`；崩溃重启扫描所有 `DISPATCHING` 自动转为 **`PENDING_VERIFICATION`（待核实）** 绝不自动重发。
    - 提供 `POST /api/approvals/items/:itemId/resolve` 接口及 Web/飞书核实卡片按钮，允许用户人工核查外部系统（如检查邮箱发件箱）后将其显式标记为 **`DONE`（确认已生效）** 或 **`FAILED`（确认未生效，可另行发起带新 `idempotency_key` 的新审批单）**。
+
+---
+
+### 5.8 `v1.1` 专项架构设计：右侧对话记录与无缝续聊 + 已连接应用中心与邮箱实时监听
+
+针对 `v1.0.1` 实际自用中暴露的两项高频痛点（① 界面右侧缺乏对话历史与大纲栏、关闭浏览器或重启网关后长对话续聊断档；② 缺乏已连接应用全景视图与邮箱实时监听即时提醒），`v1.1` 通过 **`PRAGMA user_version: 4 -> 5`** 统一补齐数据层、连接器层与前端交互层。
+
+#### 5.8.1 SQLite `PRAGMA user_version: 4 -> 5` 增量迁移（`packages/memory/migration-v5.ts`）
+
+```sql
+-- 1. 会话元数据主表（取代此前仅从 turns 表 DISTINCT session 隐式推导的做法）
+CREATE TABLE IF NOT EXISTS sessions (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,                                          -- 首轮消息自动提炼标题，支持用户手动重命名
+  kind TEXT NOT NULL DEFAULT 'user' CHECK(kind IN ('user', 'system')), -- 区分用户会话与 cron/heartbeat/webhook
+  privacy_mode TEXT NOT NULL DEFAULT 'PUBLIC' CHECK(privacy_mode IN ('PUBLIC', 'STRICT_LOCAL')),
+  pinned INTEGER NOT NULL DEFAULT 0,
+  archived INTEGER NOT NULL DEFAULT 0,
+  draft_text TEXT NOT NULL DEFAULT '',                          -- 未发送输入草稿，关闭重开不丢失
+  last_message_preview TEXT NOT NULL DEFAULT '',
+  turn_count INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS sessions_sort ON sessions(archived, kind, pinned DESC, updated_at DESC);
+
+-- 2. 长对话压缩摘要检查点表（按隐私作用域隔离，解决关闭重开/重启后 context.summary 丢失问题）
+CREATE TABLE IF NOT EXISTS session_summaries (
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  privacy_scope TEXT NOT NULL CHECK(privacy_scope IN ('PUBLIC', 'STRICT_LOCAL')),
+  summary_text TEXT NOT NULL,
+  compacted_until_seq INTEGER NOT NULL,                         -- 已压缩到的 transcript.seq 水位线
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (session_id, privacy_scope)
+);
+
+-- 3. 邮箱监听增量水位表（保证重启/断网/休眠不漏读、不重复轰炸旧邮件）
+CREATE TABLE IF NOT EXISTS mail_watermarks (
+  account_id TEXT NOT NULL,
+  folder TEXT NOT NULL,
+  uidvalidity TEXT NOT NULL,
+  last_uid INTEGER NOT NULL,
+  last_sync_at INTEGER NOT NULL,
+  last_error TEXT,
+  PRIMARY KEY (account_id, folder)
+);
+
+-- 4. 邮箱有效信息摘要与去重记录表（默认不永久明文存超大原始正文与附件）
+CREATE TABLE IF NOT EXISTS mail_events (
+  id TEXT PRIMARY KEY,
+  account_id TEXT NOT NULL,
+  folder TEXT NOT NULL,
+  uid INTEGER NOT NULL,
+  message_id TEXT NOT NULL,
+  from_addr TEXT NOT NULL,
+  subject TEXT NOT NULL,
+  received_at INTEGER NOT NULL,
+  privacy_level TEXT NOT NULL CHECK(privacy_level IN ('STANDARD', 'SENSITIVE', 'STRICT_LOCAL')),
+  is_valuable INTEGER NOT NULL DEFAULT 0,
+  urgency TEXT NOT NULL DEFAULT 'normal' CHECK(urgency IN ('low', 'normal', 'urgent')),
+  category TEXT NOT NULL DEFAULT 'general',
+  title TEXT NOT NULL DEFAULT '',
+  summary_json TEXT NOT NULL DEFAULT '[]',                      -- JSON string[]: 2~4 条核心要点
+  action_items_json TEXT NOT NULL DEFAULT '[]',                 -- JSON string[]: 待办事项与截止时间
+  notified INTEGER NOT NULL DEFAULT 0,
+  linked_session TEXT,                                          -- 用户点击“转入对话跟进”后关联的 session_id
+  created_at INTEGER NOT NULL,
+  UNIQUE (account_id, message_id),
+  UNIQUE (account_id, folder, uid)
+);
+CREATE INDEX IF NOT EXISTS mail_events_recent ON mail_events(is_valuable, received_at DESC);
+
+-- 5. 自动回填历史 turns 已有会话至 sessions 表（幂等）
+INSERT OR IGNORE INTO sessions (id, title, kind, privacy_mode, turn_count, created_at, updated_at)
+SELECT
+  session,
+  CASE WHEN session = 'main' THEN '主会话' ELSE session END,
+  CASE WHEN session LIKE 'cron:%' OR session LIKE 'webhook:%' OR session IN ('heartbeat', 'consolidation') THEN 'system' ELSE 'user' END,
+  CASE WHEN session LIKE 'private-%' THEN 'STRICT_LOCAL' ELSE 'PUBLIC' END,
+  COUNT(*),
+  unixepoch() * 1000,
+  unixepoch() * 1000
+FROM turns
+GROUP BY session;
+
+PRAGMA user_version = 5;
+```
+
+#### 5.8.2 任务 1 技术方案：右侧对话记录面板与关闭后无缝续聊
+
+1. **后端会话与上下文续聊改造（`packages/memory/store.ts`, `packages/core/agent.ts`, `apps/gateway/server.ts`）**：
+   - **显式会话生命周期 API**：
+     - `GET /api/sessions?kind=user|system|all&q=&archived=0`：返回结构化 `SessionSummary[]`（按 `pinned DESC, updated_at DESC` 排序，支持按标题、预览及 `transcript` 内容跨会话检索）。
+     - `POST /api/sessions`：立即落盘空会话记录（支持指定自定义名称或自动生成 `chat-<shortId>` 及 `privacy_mode`），刷新或关闭页面不再消失。
+     - `PATCH /api/sessions/:session`：更新 `title`、`pinned`、`archived`、`draft_text`。
+     - `DELETE /api/sessions/:session`：默认软归档；携带 `?purge=1` 时确认级联清理该会话记录（保留 `outbound_audit` 与 `usage_ledger` 审计账本不删）。
+     - `GET /api/sessions/:session/history?beforeSeq=&limit=50`：长对话游标分页加载历史事件与关联 `mutations` / `tickets`，WS `snapshot` 首屏默认推送最近 40 轮，避免上千轮历史撑爆内存。
+   - **压缩检查点持久化与跨回合隐私隔离**：
+     - `AgentLoop.run()` 启动时按当前作用域（`PUBLIC` 读公开检查点；`STRICT_LOCAL` 优先读私密检查点）从 `session_summaries` 恢复 `context.summary`，并仅查询 `transcript.seq > compacted_until_seq` 的增量消息拼入 `context.history`。
+     - `Compactor.fit()` 每次压缩完成后，立即在单事务内 upsert `session_summaries`（严格禁止把包含 `STRICT_LOCAL` 污点的压缩摘要写入 `privacy_scope = 'PUBLIC'` 记录）。
+     - 每一轮完成时自动更新 `sessions.updated_at`、`turn_count`、`last_message_preview`；首轮自动将首句精简为默认 `title`（`<= 24` 字，不覆盖用户已手动重命名的标题）。
+     - 对网关重启中断（`status = 'interrupted'`）的末轮，支持前端一键触发【继续对话】重新入队，并自动带上先前的有效上下文。
+
+2. **前端三栏布局与右侧 `HistoryRail`（`apps/web/src.tsx`, `apps/web/components/chat-view.tsx`, 新增 `apps/web/components/history-rail.tsx`）**：
+   - **布局升级**：桌面端（`>= 1100px`）对话页采用「左侧紧凑导航 + 中间主对话流 + **右侧可折叠对话记录栏 `HistoryRail`（宽 `280px–320px`）**」三栏结构；窄屏/移动端通过顶栏按钮切换右侧抽屉。
+   - **右侧栏双视图**：
+     - **Tab 1「对话记录」**：顶部跨会话搜索框 + 【新建对话】按钮 + 分组列表（置顶 / 今天 / 昨天 / 近 7 天 / 更早），每张卡片展示标题、末句摘要、相对时间、轮次数、私密徽标，提供重命名、置顶和归档操作，已归档会话可恢复或经确认后彻底删除；底部可一键切换显示「后台任务记录（`cron/heartbeat/webhook`）」。
+     - **Tab 2「当前大纲」**：列出当前会话内每一轮的用户提问摘要与时间戳，点击平滑滚动并高亮定位到主对话流对应轮次。
+   - **关闭后自动恢复**：前端将 `lastActiveSession` 与 `historyRailOpen` 持久化至 `localStorage`（URL 未显式带 `?session=` 时自动回到上次会话）；输入框草稿经 `500ms` 防抖同步至 `PATCH /api/sessions/:session`（同时本地 `localStorage` 兜底），重新打开页面原样恢复会话与未发草稿。
+
+#### 5.8.3 任务 2 技术方案：已连接应用中心（`ConnectorRegistry`）与实时邮箱监听引擎
+
+1. **端到端数据流与零注入安全隔离**：
+
+```mermaid
+flowchart LR
+    IMAP["外部邮箱服务器\n(QQ / 163 / Gmail / Outlook / 企业邮)"] -- "IMAP IDLE 长连接\n+ 断线退避兜底轮询" --> Watcher["MailWatcher\n(packages/connectors/mail-watcher.ts)"]
+    Watcher --> Dedup["UIDVALIDITY + last_uid 水位\n& Message-ID 去重校验"]
+    Dedup --> Filter["规则预过滤\n(VIP 白名单 / 显式忽略发件人)"]
+    Filter -- "命中过滤垃圾" --> Skip["仅落盘 is_valuable=0\n零模型消耗"]
+    Filter -- "待判定新邮件" --> Parse["mailparser MIME 解析\nHTML转纯文本 (<= 256 KiB)\n包裹 untrusted_external_content"]
+    Parse --> Digest["Zero-Tool 结构化摘要器\n(禁任何工具调用 · fast / private 槽位\nSENSITIVE 过 PiiVault)"]
+    Digest --> DB[("SQLite mail_events\n+ mail_watermarks")]
+    Digest -- "is_valuable=true\n(积压>10封自动合并)" --> Notify["Scheduler.notify & Outbox\n(DND/断网解耦 + VIP urgent 穿透)"]
+    Notify --> IM["飞书 / Telegram 秒级推送"]
+    Notify --> WebPush["Web WS notification\n& 浏览器桌面提醒"]
+```
+
+2. **`config.yaml` 新增 `mail` 配置节（`packages/shared/config.ts`）**：
+
+```yaml
+mail:
+  accounts:
+    - id: work-mail                      # 唯一标识 (^[a-z0-9][a-z0-9_-]{0,31}$)
+      label: 工作邮箱                     # Web 界面展示名称
+      protocol: imap                     # 首期固定 imap (预留 gmail_api / graph_api)
+      host: imap.qq.com                  # 如 imap.exmail.qq.com / imap.163.com / imap.gmail.com / outlook.office365.com
+      port: 993
+      tls: true                          # 强制 TLS 加密传输
+      username: me@example.com
+      password_env: PEPSIDOT_MAIL_WORK_PASS # 强制从环境变量读取授权码/应用密码，严禁明文写进 config.yaml
+      folders: ["INBOX"]                 # 监听目录，默认仅收件箱
+      privacy: STANDARD                  # STANDARD | SENSITIVE | STRICT_LOCAL (私密邮箱强制本地模型总结)
+      target_channel: all_im             # web | feishu | telegram | all_im
+      poll_fallback_minutes: 5           # IDLE 异常或服务端不支持 IDLE 时的兜底增量轮询周期
+      digest_batch_threshold: 10         # 断网/休眠恢复后单次积压超过此数量时自动合并为 1 条精选汇总
+      vip_senders:                       # 命中发件人/域名必推，默认升级 urgency=urgent 可穿透免打扰
+        - "@important-client.com"
+        - "boss@company.com"
+      ignore_senders:                    # 命中直接静默过滤，零模型费用
+        - "noreply@newsletter.example.com"
+      ignore_keywords: []                 # 可为模型补充分类关键词，命中后仍由模型判断
+```
+
+3. **核心工程约束与安全防线（`packages/connectors/`）**：
+   - **`MailWatcher`（`packages/connectors/mail-watcher.ts`）**：
+     - 封装 `imapflow` 客户端，每个启用的 `account` 维护独立连接状态机（`connecting -> idle -> syncing -> backoff -> error`），支持 `AbortSignal` 优雅关闭；对不支持 `IDLE` 或长连接静默假死的邮箱服务器（常见于部分企业邮/163），内置 `NOOP` 心跳保活（默认 4 分钟）与 `poll_fallback_minutes` 兜底增量对账。
+     - **防历史旧邮件轰炸**：首次连接某 `(account_id, folder)` 在 `mail_watermarks` 无记录时，仅读取当前 `mailbox.uidNext - 1` 写入初始水位线，**不拉取历史存量邮件**；若邮箱 `uidvalidity` 发生变化，重置为新基线并记日志告警，绝不重复推送旧邮件。
+     - **网络审计与隐私门禁**：所有 IMAP 连接目标通过 `OutboundNetworkAuditor` 记录 `kind = 'mail_imap'`；严格仅授予 **L0 只读监听权限**（打开邮箱时使用 `readOnly: true`，绝不擅自标记已读、删除或外发回信）。
+   - **`MailDigestEngine`（`packages/connectors/mail-digest.ts`）**：
+     - 使用 `mailparser` 解析主题、发件人、日期、纯文本正文（优先 `text`，无则安全剥离 HTML `<script>/<style>` 转纯文本，截断上限 `256 KiB`；附件仅提取文件名与大小列表，不自动下载或执行）。
+     - 正文强制包裹 `<untrusted_external_content>...</untrusted_external_content>`，调用 `ModelRouter.generate()` 时**`tools: {}` 严格置空（Zero-Tool 沙箱）**，杜绝恶意邮件通过 Prompt 注入触发任何本地或外部工具。
+     - 槽位与隐私路由：`account.privacy === 'STRICT_LOCAL'` 强制走 `private` 本地模型槽位（并经 `ChannelEgressGate` 控制 IM 出域）；`SENSITIVE` 先经 `PiiVault` 脱敏再送 `fast` 槽位总结，持久化摘要和提醒保留脱敏值。`STANDARD` 走 `fast` 槽位，云端输入自动脱敏，生成后在摘要中回填已识别值。`STRICT_LOCAL` 本地摘要保留原始联系方式，邮件的 IM 提醒保留本地查看提示。后台摘要以 `P2` 优先级运行，受 `BudgetLedger` 约束。
+     - 强约束 Zod 输出解析：`{ is_valuable: boolean, urgency: 'low'|'normal'|'urgent', category: string, title: string, summary: string[], action_items: string[] }`；规则层命中 `vip_senders` 时强制 `is_valuable = true` 且 `urgency = 'urgent'`。`List-Unsubscribe`、退订页脚和 `ignore_keywords` 仅作为模型分类信号。
+   - **即时提醒与断网/DND 复用**：
+     - 判定为有效新邮件后，组装结构化提醒文案（含邮箱标签、紧急标记、发件人、一句话标题、核心要点与待办清单），调用既有 `Scheduler.notify(account.target_channel, notice)` 投递至飞书 / Telegram（天然复用 `outbound_outbox` 断网补推与免打扰合并机制）；同时向所有在线 Web 客户端广播 `{ type: 'notification', source: 'mail', digestId, urgency, title, summary }`，前端弹出实时提醒横幅并在用户授权后触发浏览器原生 `Notification` 系统通知。
+   - **`ConnectorRegistry` 与「已连接应用」接口（`packages/connectors/registry.ts`, `apps/gateway/server.ts`, `apps/web/apps-panel.tsx`）**：
+     - 统一聚合 5 类外部连接状态：Channels（Web / CLI / 飞书 / Telegram）、Mail Accounts（在线/重连/错误状态、最近同步时间、累计有效提醒数）、MCP Servers（传输模式、工具数、探测态）、Local Vaults（路径有效性、已索引文件/切片数）、Webhooks & Model Backends。
+     - 暴露 REST API：
+       - `GET /api/apps`：返回完整已连接应用清单与实时状态；
+       - `POST /api/apps/mail/:accountId/test`：一键测试 IMAP 登录与收件箱只读探测；
+       - `POST /api/apps/mail/:accountId/sync`：立即触发一次增量同步；
+       - `GET /api/mail/digests?accountId=&valuableOnly=1&limit=50`：查询历史有效邮件摘要；
+       - `POST /api/mail/digests/:id/chat`：创建（或复用）一个会话并注入该邮件摘要上下文（包裹 `<untrusted_external_content>`），直接跳转到对话页让用户追问或起草回复（实际外发另走 L2 审批）。
+     - 前端侧边栏「工作台」区新增 **「已连接应用」** 入口，包含「应用连接全景」与「邮箱有效摘要」双子区，用户无需翻 `config.yaml` 即可一眼看清当前连接了哪些 App、邮箱监听是否在线以及最新提炼的有效邮件。
 
 ---
 

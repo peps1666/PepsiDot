@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { Store } from '../memory/store.js';
-import type { Config } from '../shared/config.js';
+import { isLocalModel, type Config } from '../shared/config.js';
 import type { Priority, Slot } from '../shared/protocol.js';
 
 type Price = Config['pricing'][string];
@@ -73,7 +73,7 @@ export class BudgetLedger {
   private hold(request: Request) {
     const report = this.report();
     const periods = [report.day, report.monthly];
-    const local = request.provider === 'ollama';
+    const local = isLocalModel(request.provider);
     if (!local && !request.price && periods.some(period => period.cap !== undefined)) throw new BudgetError('云模型未配置单价');
     const estimated = !local && request.price ? roundedUp((
       Math.ceil(request.estimatedInput * 1.25) * Math.max(request.price.input_per_1m, request.price.cached_input_per_1m ?? 0) +
@@ -93,11 +93,11 @@ export class BudgetLedger {
     this.store.db.prepare(`INSERT INTO usage_ledger(id,turn_id,slot,priority,provider,model,estimated_max_usd,
       status,billing_date,billing_month,created_at) VALUES (?,?,?,?,?,?,?,'reserved',?,?,?)`)
       .run(id, request.turn ?? null, request.slot, request.priority, request.provider, request.model, estimated, report.date, report.month, this.now());
-    return { id, estimated, date: report.date, month: report.month };
+    return { id, local, estimated, date: report.date, month: report.month };
   }
 
   settle(hold: ReturnType<BudgetLedger['hold']>, price: Price | undefined, usage?: Usage) {
-    const usd = usage ? price ? actualCost(price, usage) : 0 : hold.estimated;
+    const usd = hold.local ? 0 : usage && price ? actualCost(price, usage) : hold.estimated;
     this.store.db.prepare(`UPDATE usage_ledger SET status='settled',input_tokens=?,output_tokens=?,cached_tokens=?,actual_usd=?
       WHERE id=? AND status='reserved'`).run(usage?.input ?? 0, usage?.output ?? 0, usage?.cached ?? 0, usd, hold.id);
     for (const [period, key, cap] of [

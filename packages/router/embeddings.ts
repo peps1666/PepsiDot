@@ -1,14 +1,18 @@
 import type { Embed } from '../memory/memories.js';
-import type { Config } from '../shared/config.js';
-import type { OutboundNetworkAuditor } from './network.js';
+import { localEndpoint, type Config } from '../shared/config.js';
+import { compatibleConnection, type OutboundNetworkAuditor } from './network.js';
 
 export function ollamaEmbeddings(config: Config, network: OutboundNetworkAuditor): Embed {
-  const url = new URL(config.ollama.url);
-  if (url.hostname === 'localhost') url.hostname = '127.0.0.1';
-  const model = config.ollama.embedding_model;
+  return ollamaEmbed({ url: config.ollama.url, model: config.ollama.embedding_model, allow_private_lan: false }, network);
+}
+
+function ollamaEmbed(backend: Omit<Extract<Config['local_embedding'], { provider: 'ollama' }>, 'provider'>,
+  network: OutboundNetworkAuditor): Embed {
+  const url = localEndpoint(backend.url);
+  const model = backend.model;
   let localModel = false;
   return async (scope, texts, signal, purpose) => {
-    const send = network.for(scope, 'ollama_embed', url.origin);
+    const send = network.for(scope, 'ollama_embed', url.origin, backend.allow_private_lan);
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(20_000)]);
     if (!localModel) {
       const check = await send(url.origin + '/api/show', {
@@ -32,5 +36,37 @@ export function ollamaEmbeddings(config: Config, network: OutboundNetworkAuditor
     });
     if (!response.ok) throw new Error('本地 Embedding 不可用');
     return (await response.json()).embeddings;
+  };
+}
+
+export function embeddingIdentity(config: Config) {
+  const backend = config.local_embedding;
+  if (backend.provider === 'none') return;
+  if (backend.provider === 'ollama' && localEndpoint(backend.url).origin === localEndpoint(config.ollama.url).origin) {
+    return backend.model;
+  }
+  const endpoint = backend.provider === 'ollama' ? localEndpoint(backend.url).origin : compatibleConnection(backend).baseURL;
+  return JSON.stringify([backend.provider, endpoint, backend.model]);
+}
+
+export function localEmbeddings(config: Config, network: OutboundNetworkAuditor): Embed | undefined {
+  const backend = config.local_embedding;
+  if (backend.provider === 'none') return;
+  if (backend.provider === 'ollama') return ollamaEmbed(backend, network);
+  return async (scope, input, signal) => {
+    const connection = compatibleConnection(backend);
+    const send = network.for(scope, 'local_embed', connection.origin, backend.allow_private_lan);
+    const response = await send(connection.baseURL + '/embeddings', {
+      method: 'POST', headers: { ...connection.headers, 'content-type': 'application/json' },
+      signal: AbortSignal.any([signal, AbortSignal.timeout(20_000)]),
+      body: JSON.stringify({ model: backend.model, input }),
+    });
+    if (!response.ok) { await response.body?.cancel(); throw new Error('本地 Embedding 不可用'); }
+    const { data } = await response.json() as { data: { index?: number; embedding: number[] }[] };
+    if (data.some(row => row.index !== undefined)) {
+      data.sort((a, b) => (a.index ?? -1) - (b.index ?? -1));
+      if (data.some((row, index) => row.index !== index)) throw new Error('Embedding 返回了无效的向量序号');
+    }
+    return data.map(row => row.embedding);
   };
 }

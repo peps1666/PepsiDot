@@ -14,15 +14,19 @@ export function childEnvironment() {
 }
 
 export class MCPHostManager {
+  private status = new Map<string, { status: 'connected' | 'error'; tools?: number; testedAt: number }>();
+
+  health(name: string) { return this.status.get(name); }
+
   constructor(private config: McpConfig[], private network: OutboundNetworkAuditor, private cwd: string) {}
 
-  async discover(scope: Scope, signal: AbortSignal, onFailure: (name: string) => void) {
+  async discover(scope: Scope, signal: AbortSignal, onFailure: (name: string) => void, selected?: string) {
     const tools: Record<string, ToolDefinition> = {};
     const groups: Record<string, { description: string; names: string[] }> = {};
     const clients: Client[] = [];
     const close = () => Promise.allSettled(clients.map(client => client.close()));
     if (scope.privacy === 'STRICT_LOCAL' || scope.localOnly) return { tools, groups, close };
-    await Promise.all(this.config.map(async server => {
+    await Promise.all(this.config.filter(server => !selected || server.name === selected).map(async server => {
       const client = new Client({ name: 'pepsidot', version: '0.3.0' });
       clients.push(client);
       try {
@@ -77,7 +81,10 @@ export class MCPHostManager {
             },
           };
         }
+        this.status.set(server.name,{ status:'connected',tools:group.names.length,testedAt:Date.now() });
       } catch {
+        delete groups[server.name];
+        if (!signal.aborted) this.status.set(server.name,{ status:'error',testedAt:Date.now() });
         await client.close().catch(() => {});
         if (!signal.aborted) onFailure(server.name);
       }

@@ -3,9 +3,9 @@ import { createAnthropic } from '@ai-sdk/anthropic';
 import { createGoogleGenerativeAI } from '@ai-sdk/google';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { jsonSchema, streamText, tool, type LanguageModel, type ModelMessage } from 'ai';
-import type { Config } from '../shared/config.js';
+import { isLocalModel, localEndpoint, type Config } from '../shared/config.js';
 import type { Message, Slot, ToolCall } from '../shared/protocol.js';
-import { OutboundNetworkAuditor, type Scope } from './network.js';
+import { compatibleConnection, OutboundNetworkAuditor, type Fetch, type Scope } from './network.js';
 import { BudgetError, type BudgetLedger } from './budget.js';
 import { PiiVault, higherPrivacy } from './pii.js';
 
@@ -22,6 +22,25 @@ export interface ModelRouter {
   generate(scope: Scope, request: Generation): Promise<{ text: string; calls: ToolCall[] }>;
 }
 type ModelChoice = NonNullable<Config['slots']['main']>['primary'];
+
+export async function compatibleModels(send: Fetch, connection: ReturnType<typeof compatibleConnection>, signal: AbortSignal) {
+  try {
+    const response = await send(connection.baseURL + '/models', { headers: connection.headers, signal });
+    if (!response.ok) { await response.body?.cancel(); return; }
+    const payload = await response.json();
+    if (Array.isArray(payload?.data) && payload.data.every((entry: { id?: unknown } | null) => typeof entry?.id === 'string')) {
+      return payload.data.map((entry: { id: string }) => entry.id) as string[];
+    }
+  } catch { /* The backend may only support the health endpoint. */ }
+}
+
+export async function compatibleHealth(send: Fetch, connection: ReturnType<typeof compatibleConnection>, signal: AbortSignal) {
+  try {
+    const response = await send(connection.origin + '/health', { headers: connection.headers, signal });
+    await response.body?.cancel();
+    return response.ok;
+  } catch { return false; }
+}
 
 function modelMessages(messages: Message[]): ModelMessage[] {
   const mapped: ModelMessage[] = [];
@@ -47,34 +66,51 @@ function modelMessages(messages: Message[]): ModelMessage[] {
 }
 
 export class SdkModelRouter implements ModelRouter {
-  private ollamaOrigin: string;
   private verified = new WeakMap<Scope, Set<string>>();
 
-  constructor(private config: Config, private network: OutboundNetworkAuditor, private ledger?: BudgetLedger) {
-    const url = new URL(config.ollama.url);
-    if (url.hostname === 'localhost') url.hostname = '127.0.0.1';
-    this.ollamaOrigin = url.origin;
-  }
+  constructor(private config: Config, private network: OutboundNetworkAuditor, private ledger?: BudgetLedger) {}
 
   private async model(scope: Scope, candidate: ModelChoice, signal: AbortSignal, purpose?: Generation['purpose']): Promise<LanguageModel> {
+    const backend = this.config.local_llm;
+    const models = this.verified.get(scope) ?? new Set<string>();
+    const key = `${candidate.provider}:${candidate.model}`;
+    const deadline = () => AbortSignal.any([signal, AbortSignal.timeout(5_000)]);
+    if (candidate.provider === 'local_openai') {
+      if (backend.provider !== 'openai_compatible') throw new Error('请配置 OpenAI 兼容的 local_llm');
+      const connection = compatibleConnection(backend);
+      const localFetch = this.network.for(scope, purpose === 'summary' ? 'local_summary' : 'local_llm',
+        connection.origin, backend.allow_private_lan);
+      if (!models.has(key)) {
+        const available = await compatibleModels(localFetch, connection, deadline());
+        signal.throwIfAborted();
+        if (available ? !available.includes(candidate.model) : !await compatibleHealth(localFetch, connection, deadline())) {
+          throw new Error('OpenAI 兼容本地模型不可用');
+        }
+        models.add(key);
+        this.verified.set(scope, models);
+      }
+      return createOpenAICompatible({ name: 'local_openai', baseURL: connection.baseURL, apiKey: connection.apiKey,
+        fetch: localFetch }).chatModel(candidate.model);
+    }
     if (candidate.provider === 'ollama') {
-      const localFetch = this.network.for(scope, purpose === 'summary' ? 'ollama_summary' : 'ollama', this.ollamaOrigin);
-      const models = this.verified.get(scope) ?? new Set<string>();
-      if (!models.has(candidate.model)) {
-        const response = await localFetch(this.ollamaOrigin + '/api/show', {
+      const ollama = backend.provider === 'ollama' ? backend : { base_url: this.config.ollama.url, allow_private_lan: false };
+      const origin = localEndpoint(ollama.base_url).origin;
+      const localFetch = this.network.for(scope, purpose === 'summary' ? 'ollama_summary' : 'ollama', origin, ollama.allow_private_lan);
+      if (!models.has(key)) {
+        const response = await localFetch(origin + '/api/show', {
           method: 'POST', headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ model: candidate.model }),
-          signal: AbortSignal.any([signal, AbortSignal.timeout(5_000)]),
+          signal: deadline(),
         });
         const model = response.ok ? await response.json() as Record<string, unknown> : undefined;
         if (!model?.model_info || model.remote_host || model.remote_model) {
           throw new Error('Ollama 未提供可用的本地模型');
         }
-        models.add(candidate.model);
+        models.add(key);
         this.verified.set(scope, models);
       }
       return createOpenAICompatible({
-        name: 'ollama', baseURL: this.ollamaOrigin + '/v1', fetch: localFetch,
+        name: 'ollama', baseURL: origin + '/v1', fetch: localFetch,
       }).chatModel(candidate.model);
     }
     const cloud = candidate;
@@ -96,12 +132,13 @@ export class SdkModelRouter implements ModelRouter {
     const masked = vault.transform(request.messages);
     if (vault.sensitive) scope.privacy = higherPrivacy(scope.privacy, 'SENSITIVE');
     const slot: Slot = scope.privacy === 'STRICT_LOCAL' ? 'private' : request.purpose === 'summary' ? 'fast' : scope.slot ?? 'main';
-    const local = { provider: 'ollama', model: this.config.ollama.model } as const;
+    const backend = this.config.local_llm;
+    const local = { provider: backend.provider === 'openai_compatible' ? 'local_openai' : 'ollama', model: backend.model } as const;
     const chosen = this.config.slots[slot] ?? (slot !== 'private' ? this.config.slots.main : undefined);
     const preferred = chosen ? [chosen.primary, ...chosen.fallback] :
       slot !== 'private' && this.config.cloud ? [this.config.cloud] : [];
     const candidates = [...preferred, local].filter((entry, i, all) =>
-      (!(scope.privacy === 'STRICT_LOCAL' || scope.localOnly) || entry.provider === 'ollama') &&
+      (!(scope.privacy === 'STRICT_LOCAL' || scope.localOnly) || isLocalModel(entry.provider)) &&
       all.findIndex(value => value.provider === entry.provider && value.model === entry.model) === i);
     let denied: BudgetError | undefined;
     let last: ModelChoice | undefined;
@@ -109,7 +146,7 @@ export class SdkModelRouter implements ModelRouter {
     for (const candidate of candidates) {
       request.signal.throwIfAborted();
       last = candidate;
-      const isLocal = candidate.provider === 'ollama';
+      const isLocal = isLocalModel(candidate.provider);
       const price = isLocal ? undefined : this.config.pricing[`${candidate.provider}:${candidate.model}`] ?? this.config.pricing[candidate.model];
       const messages = isLocal ? request.messages : masked;
       let hold: Awaited<ReturnType<BudgetLedger['reserve']>> | undefined;
@@ -167,6 +204,7 @@ export class SdkModelRouter implements ModelRouter {
     }
     if (denied) throw new BudgetError(denied.message + '，本地接管不可用');
     if (last?.provider === 'ollama') throw new Error(`本地 Ollama 请求失败。请启动 Ollama 并确认已安装本机模型 ${last.model}。`);
+    if (last?.provider === 'local_openai') throw new Error(`OpenAI 兼容本地模型请求失败。请运行 pepsidot doctor 并确认已加载 ${last.model}。`);
     throw new Error('云模型请求失败。请检查模型配置、密钥和网络连接。');
   }
 }

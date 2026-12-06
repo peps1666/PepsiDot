@@ -53,6 +53,16 @@ export function feishuAdapter(owner: string, appId: string, appSecret: string): 
   const connection = new WSClient(options);
   return {
     channel: 'feishu', owner,
+    status: () => ({
+      idle:'configured',connecting:'connecting',connected:'connected',reconnecting:'backoff',failed:'error',
+    } as const)[connection.getConnectionStatus().state],
+    test: async () => {
+      const response = await fetch('https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal', {
+        method:'POST', headers:{ 'content-type':'application/json' },
+        body:JSON.stringify({ app_id:appId, app_secret:appSecret }), redirect:'error', signal:AbortSignal.timeout(6000),
+      });
+      return response.ok && (await response.json() as { code?: number }).code === 0;
+    },
     start(handlers) {
       const dispatcher = new EventDispatcher({ loggerLevel: LoggerLevel.error }).register({
         'im.message.receive_v1': ({ sender, message }) => {

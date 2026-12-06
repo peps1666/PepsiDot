@@ -19,6 +19,8 @@ export type ChannelHandlers = {
 };
 export interface ChannelAdapter {
   channel: Channel;
+  test?: () => Promise<boolean>;
+  status?: () => 'connected' | 'configured' | 'connecting' | 'backoff' | 'error';
   owner: string;
   start(handlers: ChannelHandlers): () => void | Promise<void>;
   send(payload: ChannelPayload): Promise<void>;

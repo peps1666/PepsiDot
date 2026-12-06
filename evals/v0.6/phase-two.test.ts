@@ -122,11 +122,11 @@ test('09 v1 增量迁移保留会话，20 条记忆支持中文 1–2 字与跨�
   `);
   oldDb.close();
   const migrated = new Store(dbPath);
-  expect(migrated.db.pragma('user_version', { simple: true })).toBe(4);
+  expect(migrated.db.pragma('user_version', { simple: true })).toBe(5);
   expect(migrated.messages('main')[0].text).toBe('一期记录');
   migrated.db.close();
   const reopened = new Store(dbPath);
-  expect(reopened.db.pragma('user_version', { simple: true })).toBe(4);
+  expect(reopened.db.pragma('user_version', { simple: true })).toBe(5);
   reopened.db.close();
 
   const work = await fixture({ router: run(() => '完成') });

@@ -1,3 +1,10 @@
+export type SessionSummary = {
+  id: string; title: string; kind: 'user' | 'system'; privacy_mode: 'PUBLIC' | 'STRICT_LOCAL';
+  pinned: number; archived: number; draft_text: string; last_message_preview: string;
+  turn_count: number; created_at: number; updated_at: number;
+};
+export type MailNotification = { type: 'notification'; source: 'mail'; digestId: string;
+  urgency: 'normal' | 'urgent'; title: string; summary: string[] };
 export type Privacy = 'PUBLIC' | 'SENSITIVE' | 'STRICT_LOCAL';
 export type Slot = 'main' | 'fast' | 'heartbeat' | 'private';
 export type Priority = 'P0' | 'P1' | 'P2' | 'P3';

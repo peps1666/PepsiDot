@@ -6,9 +6,12 @@ import type { ApprovalItem, Event, Message, Mutation, Privacy, Ticket } from '..
 import { migrateV2 } from './migration.js';
 import { migrateV3 } from './migration-v3.js';
 import { migrateV4 } from './migration-v4.js';
+import { migrateV5 } from './migration-v5.js';
+import { Sessions } from './sessions.js';
 
 export class Store {
   readonly db: Database.Database;
+  readonly sessions: Sessions;
 
   constructor(path: string) {
     this.db = new Database(path);
@@ -17,8 +20,9 @@ export class Store {
     this.db.pragma('foreign_keys = ON');
     this.db.pragma('busy_timeout = 5000');
     const version = this.db.pragma('user_version', { simple: true });
-    if (version === 4) return;
-    if (![0, 1, 2, 3].includes(Number(version))) {
+    this.sessions = new Sessions(this.db);
+    if (version === 5) return;
+    if (![0, 1, 2, 3, 4].includes(Number(version))) {
       this.db.close();
       throw new Error('数据格式版本超出当前网关支持范围');
     }
@@ -56,7 +60,8 @@ export class Store {
       });
       if (Number(version) < 2) migrateV2(this.db);
       if (Number(version) < 3) migrateV3(this.db);
-      migrateV4(this.db);
+      if (Number(version) < 4) migrateV4(this.db);
+      migrateV5(this.db);
     } catch (error) {
       this.db.close();
       throw error;
@@ -114,18 +119,24 @@ export class Store {
   }
 
   messages(session: string, privacy: Privacy = 'PUBLIC'): Message[] {
-    return this.db.prepare<[string, Privacy], { body: string }>(`
-      SELECT tr.body FROM transcript tr JOIN turns t ON t.id = tr.turn
-      WHERE t.session = ? AND t.status = 'finished' AND tr.kind = 'message'
-        AND (? = 'STRICT_LOCAL' OR t.privacy <> 'STRICT_LOCAL') ORDER BY tr.seq
-    `).all(session, privacy).map(row => JSON.parse(String(row.body)));
+    return this.messageRows(session, privacy).map(row => row.message);
   }
 
-  events(session: string, query = ''): Event[] {
-    return this.db.prepare<[string, string], { body: string }>(`
+  messageRows(session: string, privacy: Privacy, after = 0) {
+    return this.db.prepare<[string, Privacy, number], { seq: number; body: string }>(`
+      SELECT tr.seq,tr.body FROM transcript tr JOIN turns t ON t.id = tr.turn
+      WHERE t.session = ? AND t.status = 'finished' AND tr.kind = 'message'
+        AND (? = 'STRICT_LOCAL' OR t.privacy <> 'STRICT_LOCAL') AND tr.seq > ? ORDER BY tr.seq
+    `).all(session, privacy, after).map(row => ({ seq: row.seq, message: JSON.parse(row.body) as Message }));
+  }
+
+  events(session: string, query = '', turns?: string[]): Event[] {
+    return this.db.prepare<[string, string, string | null, string | null], { body: string }>(`
       SELECT tr.body FROM transcript tr JOIN turns t ON t.id = tr.turn
-      WHERE t.session = ? AND tr.kind = 'event' AND instr(tr.body, ?) > 0 ORDER BY tr.seq
-    `).all(session, query).map(row => JSON.parse(String(row.body)));
+      WHERE t.session = ? AND tr.kind = 'event' AND instr(tr.body, ?) > 0
+        AND (? IS NULL OR t.id IN (SELECT value FROM json_each(?))) ORDER BY tr.seq
+    `).all(session, query, turns ? JSON.stringify(turns) : null, turns ? JSON.stringify(turns) : null)
+      .map(row => JSON.parse(String(row.body)));
   }
 
   transcript(session: string, query = '') {
@@ -141,6 +152,7 @@ export class Store {
       this.db.prepare('UPDATE turns SET status = ?, extract_status = ? WHERE id = ?')
         .run(status, status === 'finished' && extract ? 'pending' : 'skipped', turn);
       this.append(turn, 'event', event);
+      this.sessions.finish(turn);
     })();
     return event;
   }
@@ -151,11 +163,11 @@ export class Store {
     `).get(id) as Mutation | undefined;
   }
 
-  mutations(session: string): Mutation[] {
+  mutations(session: string, turns?: string[]): Mutation[] {
     return this.db.prepare(`
       SELECT m.id, m.path, m.beforeHash, m.afterHash, m.diff, m.status FROM workspace_mutations m
-      JOIN turns t ON t.id = m.turn WHERE t.session = ? ORDER BY m.rowid
-    `).all(session) as Mutation[];
+      JOIN turns t ON t.id = m.turn WHERE t.session = ? AND (? IS NULL OR t.id IN (SELECT value FROM json_each(?))) ORDER BY m.rowid
+    `).all(session, turns ? JSON.stringify(turns) : null, turns ? JSON.stringify(turns) : null) as Mutation[];
   }
 
   saveMutation(turn: string, mutation: Mutation) {
@@ -177,11 +189,11 @@ export class Store {
     return { id, turn: row.turn, expiresAt: row.expires_at, items };
   }
 
-  tickets(session: string): Ticket[] {
-    return this.db.prepare<[string], { id: string }>(
-      'SELECT a.id FROM approval_tickets a JOIN turns t ON t.id = a.turn WHERE t.session = ? ORDER BY a.rowid',
+  tickets(session: string, turns?: string[]): Ticket[] {
+    return this.db.prepare<[string, string | null, string | null], { id: string }>(
+      'SELECT a.id FROM approval_tickets a JOIN turns t ON t.id = a.turn WHERE t.session = ? AND (? IS NULL OR t.id IN (SELECT value FROM json_each(?))) ORDER BY a.rowid',
     )
-      .all(session).map(row => this.ticket(String(row.id))!);
+      .all(session, turns ? JSON.stringify(turns) : null, turns ? JSON.stringify(turns) : null).map(row => this.ticket(String(row.id))!);
   }
 
   audit(turn: string | undefined, kind: string, host: string, privacy: Privacy, publicBytes: number, blocked: boolean, mode?: string) {

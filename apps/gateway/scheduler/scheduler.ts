@@ -30,7 +30,7 @@ type Job = Omit<z.infer<typeof jobInput>, 'id' | 'kind' | 'allow_l2_approval' | 
   requires_network: number; allow_l2_approval: number; status: 'active' | 'paused' | 'waiting_network' | 'completed';
 };
 type JobResult = { turn?: string; privacy: Privacy; text: string; status: string; budgetSkipped?: boolean };
-export type Notice = { turn?: string; privacy: Privacy; text: string; urgency: 'normal' | 'urgent'; alertKey?: string };
+export type Notice = { turn?: string; privacy: Privacy; text: string; urgency: 'normal' | 'urgent'; alertKey?: string; mail?: import('../../../packages/shared/protocol.js').MailNotification };
 type Notification = { id: string; target_channel: Exclude<TargetChannel, 'all_im'>; defer_reason: 'dnd' | 'offline';
   payload_json: string; created_at: number; expires_at: number; urgency: Notice['urgency']; };
 type Options = {
@@ -307,17 +307,25 @@ export class Scheduler {
     });
   }
 
-  async notify(target: TargetChannel, notice: Notice, morning = false) {
+  async notify(target: TargetChannel, notice: Notice, morning = false, commit?: () => void) {
     const now = this.now();
-    const destinations = this.options.targets(target);
+    const destinations = [...new Set([...this.options.targets(target), ...(notice.mail ? ['web' as const] : [])])];
     const dnd = this.inDnd(now) && notice.urgency !== 'urgent';
-    const online = !dnd && destinations.some(destination => destination !== 'web') ? await this.options.online() : true;
     const insert = this.store.db.prepare(`INSERT INTO outbound_outbox(id,target_channel,defer_reason,urgency,
       payload_json,created_at,expires_at,status) VALUES (?,?,?,?,?,?,?,'pending')`);
-    for (const destination of destinations) {
-      const id = randomUUID();
-      insert.run(id,destination,dnd ? 'dnd' : 'offline',notice.urgency,JSON.stringify(notice),now,now + 4 * 24 * hour);
-      if (dnd || destination !== 'web' && !online) continue;
+    const rows = this.store.db.transaction(() => {
+      const queued = destinations.map(destination => {
+        const id = randomUUID();
+        insert.run(id,destination,dnd ? 'dnd' : 'offline',notice.urgency,JSON.stringify(notice),now,now + 4 * 24 * hour);
+        return { id,destination };
+      });
+      commit?.();
+      return queued;
+    })();
+    if (dnd) return;
+    const online = destinations.some(destination => destination !== 'web') ? this.options.online().catch(() => false) : Promise.resolve(true);
+    await Promise.all(rows.map(async ({ id,destination }) => {
+      if (destination !== 'web' && !await online) return;
       const previous = morning && !this.inDnd(now) ? this.store.db.prepare<[string, number, Privacy], Notification>(`
         SELECT * FROM outbound_outbox WHERE status='pending' AND defer_reason='dnd' AND target_channel=?
         AND expires_at>? AND json_extract(payload_json,'$.privacy')=? ORDER BY created_at
@@ -325,13 +333,14 @@ export class Scheduler {
       const message = previous.length ? { ...notice, text: notice.text + '\n\n免打扰期间的通知\n' +
         previous.map(row => '- ' + (JSON.parse(row.payload_json) as Notice).text).join('\n') } : notice;
       await this.sendRows(destination, [id], message, 'delivered', previous.map(row => row.id));
-    }
+    }));
   }
 
   private async sendRows(destination: Notification['target_channel'], ids: string[], notice: Notice, status: 'delivered' | 'merged',
     extra: string[] = []) {
     const all = [...ids, ...extra];
-    if (all.some(id => this.sending.has(id))) return;
+    const pending = this.store.db.prepare("SELECT 1 FROM outbound_outbox WHERE id=? AND status='pending'");
+    if (all.some(id => this.sending.has(id) || !pending.get(id))) return;
     all.forEach(id => this.sending.add(id));
     try {
       await this.options.send(destination, notice);
@@ -378,7 +387,8 @@ export class Scheduler {
     for (const group of grouped.values()) {
       const notices = group.map(row => JSON.parse(row.payload_json) as Notice);
       await this.sendRows(group[0].target_channel, group.map(row => row.id),
-        { privacy: notices[0].privacy, urgency: 'normal', text: '免打扰期间的通知\n' + notices.map(item => '- ' + item.text).join('\n') }, 'merged');
+        { privacy: notices[0].privacy, urgency: 'normal', text: '免打扰期间的通知\n' + notices.map(item => '- ' + item.text).join('\n'),
+          mail: notices.findLast(notice => notice.mail)?.mail }, 'merged');
     }
   }
 

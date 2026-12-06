@@ -87,7 +87,7 @@ test('19 v3 迁移、4 小时休眠补发边界、关机三天合并与后台 L1
       [call('write_file',{ path:'morning.md',content:'今日待办' })];
   }) });
   let g = work.gateway;
-  expect(g.store.db.pragma('user_version', { simple:true })).toBe(4);
+  expect(g.store.db.pragma('user_version', { simple:true })).toBe(5);
   const dbPath = join(work.home,'v2-migration-fixture.db');
   const before = new Store(dbPath);
   const oldTurn = before.begin('main','PUBLIC');
@@ -98,7 +98,7 @@ test('19 v3 迁移、4 小时休眠补发边界、关机三天合并与后台 L1
     DROP TABLE outbound_outbox; DROP TABLE job_runs; DROP TABLE scheduled_jobs; PRAGMA user_version=2;`);
   before.db.close();
   const after = new Store(dbPath);
-  expect(after.db.pragma('user_version',{simple:true})).toBe(4);
+  expect(after.db.pragma('user_version',{simple:true})).toBe(5);
   expect(after.messages('main')[0].text).toBe('二期已有记录');
   after.db.close();
   await chat(g,'每天八点半整理晨报');

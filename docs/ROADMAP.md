@@ -1,10 +1,10 @@
 # PepsiDot 项目演进路线图与实施计划 (Roadmap)
 
-> **文档版本**：v1.4  
+> **文档版本**：v1.6  
 > **适用团队规模**：个人独立开发 / 1-3 人敏捷核心团队  
-> **基准研发周期**：16 周核心迭代（达成生产级可用的 `v1.0`）+ 持续演进  
+> **基准研发周期**：16 周核心迭代（达成生产级可用的 `v1.0`）+ 3 周日常自用核心增强（`v1.1`）+ 持续演进  
 > **核心策略**：纵向切片交付（Vertical Slicing）+ 首日安全自用驱动（Safe Dogfooding from Week 4）  
-> **最后更新**：2026-12-05
+> **最后更新**：2026-12-06
 
 ---
 
@@ -27,7 +27,8 @@ flowchart LR
     P1 --> P2["Phase 2 (W5-W8)\n混合记忆、IM触达与细粒度审批\nv0.6-beta (18题评测)"]
     P2 --> P3["Phase 3 (W9-W12)\n休眠补偿调度、技能与硬预算锁\nv0.9-rc (28题评测)"]
     P3 --> P4["Phase 4 (W13-W16)\n多体协同、浏览器与真机灾备\nv1.0-stable (34题通关)"]
-    P4 --> P5["Phase 5 (v1.x+)\n实时语音、桌面伴侣与多端同步"]
+    P4 --> P45["Phase 4.5 (W17-W19)\n右侧历史续聊、应用中心与邮箱实时提醒\nv1.1-daily (42题通关)"]
+    P45 --> P5["Phase 5 (v1.2+)\n桌面伴侣、实时语音与多端协同"]
 ```
 
 ### 阶段核心目标与需求交付总览表
@@ -39,6 +40,7 @@ flowchart LR
 | **Phase 2** | Week 5 - 8 | `v0.6` | **认识你的随身助手** | `FR-01.3`, `FR-01.4`, `FR-03.3`, `FR-03.4(提取)`, `FR-07.1(跨端IM)` | 飞书/TG 双向交互（含私密内容 `pointer_only` 出域保护）、SQLite 混合长期记忆、L2 远程多选审批与断电 **【待核实】** 保护。 |
 | **Phase 3** | Week 9 - 12 | `v0.9` | **全天候数字分身** | `FR-04.3`, `FR-05.1~05.4`, `FR-06.2`, `FR-06.3`, `FR-07.3` | Cron/Heartbeat（含**休眠/关机合并补发与断网恢复**）、`SKILL.md` 自沉淀、多槽位路由、**预警软线/零扣费硬上限与并发抢占**。 |
 | **Phase 4** | Week 13 - 16 | `v1.0` | **生产级私人智能体** | `FR-01.5(完整)`, `FR-02.4`, `FR-03.4(深度睡眠)`, `FR-03.5`, `FR-04.4` | 子智能体双向隐私并行委派、独立只读笔记库、受控浏览器接管、分桶睡眠整理、34 题评测全绿 + **5 分钟全新机器灾备恢复演练**。 |
+| **Phase 4.5** | Week 17 - 19 | `v1.1` | **高频自用闭环与实时邮箱哨兵** | `FR-01.6`, `FR-01.7`, `FR-05.5` | **右侧对话记录与关闭后无缝续聊**（`sessions` + `session_summaries` 持久化）、**已连接应用中心**、**IMAP IDLE 邮箱实时监听 + 有效信息总结 + 秒级提醒**，42 题评测全绿。 |
 
 ---
 
@@ -185,24 +187,85 @@ flowchart LR
 
 ---
 
-### Phase 5：远期演进展望（v1.x - v2.0 路线储备）
+### 发布后增量补丁 `v1.0.1`：通用本地推理后端适配（Strata / OpenAI-Compatible）
 
-- **v1.1 轻量桌面伴侣壳（Tauri Companion）**：全局快捷键一键呼出悬浮窗、剪贴板动作与活动窗口截图提问。
-- **v1.2 低延迟双向语音模式**：接入实时语音流与本地 Whisper，支持通勤耳机语音对话。
-- **v1.3 多节点安全协同（Peripheral Nodes）**：台式机主大脑 Gateway 与随身笔记本边缘节点安全协同。
+> **定位**：紧随 `v1.0.0` 发布与真实自用前落地的小型架构解耦（不破坏既有 `ollama` 配置），使 PepsiDot 原生对接 **Strata 本地千问模型（默认 `http://127.0.0.1:8080/v1`）** 及 vLLM / llama.cpp 等本地引擎。  
+> **关联需求**：`FR-06.1`, `FR-01.5`（详细设计见 [ARCHITECTURE.md 5.5.5](file:///e:/Code/PepsiDot/docs/ARCHITECTURE.md#L522-L561)）
+
+- **5 处精确代码改造清单**：
+  1. `packages/shared/config.ts`：新增 `local_llm`（`provider: 'ollama' | 'openai_compatible'`、`base_url` 支持 `/v1` 路径、可选 `api_key_env`、模型名允许 `/`、可选 `allow_private_lan`）与 `local_embedding`（`ollama | openai_compatible | none`）；未配置时自动兼容映射旧 `ollama` 节；各槽位支持 `provider: 'local_openai'`。
+  2. `packages/router/models.ts`：`local_openai` 跳过 `/api/show`，改用 `/v1/models`（或 `/health`）探活并通过 `@ai-sdk/openai-compatible` 调 `/v1/chat/completions`；`BudgetLedger` 将 `local_openai` 视为免费本地后端（费用 `0`、不受硬上限阻断）。
+  3. `packages/router/embeddings.ts`：按 `local_embedding.provider` 分发支持 `ollama`（`/api/embed`）、`openai_compatible`（`/v1/embeddings`）及 `none`（纯 SQLite CJK 2-gram FTS5 无报错降级）。
+  4. `packages/router/network.ts`：`OutboundNetworkAuditor` 扩展 `local_llm` / `local_summary` / `local_embed` 白名单，严格校验配置 `localOrigin`，`STRICT_LOCAL` 下公网字节保持 `0`。
+  5. `apps/cli/maintenance.ts`：`pepsidot init` 与 `pepsidot doctor` 适配 Strata `/health` + `/v1/models` 探测，并正确展示 `local_embedding: none` 状态。
+- **`v1.0.1` 验收标准（DoD）**：
+  1. 连接本机 Strata（`http://127.0.0.1:8080/v1`，`local_embedding.provider: none`）跑通 `pepsidot doctor`、流式对话、千问 Tool Calling（改文件看 Diff 与撤销）及 `STRICT_LOCAL` 私密笔记读取，网关 `outbound_audit` 记录公网请求为 `0` 字节。
+  2. 在 `local_embedding.provider: none` 模式下，新增与搜索中文 2 字短词记忆及外部 Vault 笔记全程无报错；接入 OpenAI 兼容 `/v1/embeddings` 侧车或保留旧 `ollama` 配置时均向下 100% 兼容原有 34 道黄金评测。
+
+---
+
+### Phase 4.5（`v1.1-daily`）：右侧对话记录与续聊闭环 + 已连接应用中心与实时邮箱监听（Week 17 - Week 19）
+
+> **阶段目标**：解决进入日常重度自用后最紧迫的两大痛点——① Web 端右侧缺乏对话历史记录、关闭浏览器或重启网关后无法无缝续聊；② 看不到当前系统到底连接了哪些外部 App，且缺少最核心的“实时监听邮箱 -> 提炼有效信息 -> 新内容立刻推送提醒”闭环。  
+> **关联需求**：`FR-01.6`, `FR-01.7`, `FR-05.5`（架构与 Schema 详见 [ARCHITECTURE.md 5.8](file:///e:/Code/PepsiDot/docs/ARCHITECTURE.md)）  
+> **团队分工建议**：本阶段拆为 **任务包 A（W17 会话持久化与右侧历史栏）** 与 **任务包 B（W18–W19 已连接应用中心与邮箱实时监听）**，在共同约定 `migration-v5.ts` Schema 后可由 2 位工程师并行交付。
+
+#### Week 17（任务包 A）：会话持久化、右侧对话历史栏与关闭后无缝续聊（`FR-01.6`）
+- **数据库与持久化层（`packages/memory/`）**：
+  1. 新增 `packages/memory/migration-v5.ts`（`PRAGMA user_version: 4 -> 5`）：落地 `sessions`、`session_summaries`、`mail_watermarks`、`mail_events` 四张表，并幂等回填历史 `turns` 会话记录。
+  2. 升级 `packages/memory/store.ts`：新增会话 CRUD、跨会话关键词检索、草稿保存、分页 `events(session, { beforeSeq, limit })` 及 `getSummary / upsertSummary(session, privacyScope, text, untilSeq)`。
+- **认知内核与网关接口（`packages/core/agent.ts`, `apps/gateway/server.ts`）**：
+  3. 改造 `AgentLoop` 与 `Compactor`：每轮自动从 `session_summaries` 恢复当前隐私作用域的压缩检查点并仅拼装 `seq > compacted_until_seq` 增量历史；压缩后立即落盘更新检查点（严禁把 `STRICT_LOCAL` 摘要写入 `PUBLIC` 作用域）；每轮结束自动更新 `sessions.updated_at`、`turn_count`、`last_message_preview` 及首轮自动标题。
+  4. 升级/新增 REST API：`GET /api/sessions`（返回结构化 `SessionSummary[]`，区分 `user` / `system`）、`POST /api/sessions`（新建空会话立即落盘）、`PATCH /api/sessions/:session`（重命名/置顶/归档/保存草稿）、`DELETE /api/sessions/:session`、`GET /api/sessions/:session/history`。
+- **Web 前端三栏改造与自动恢复（`apps/web/`）**：
+  5. 新增 `apps/web/components/history-rail.tsx`，改造 `apps/web/src.tsx`、`apps/web/components/chat-view.tsx` 与 `apps/web/styles.css`：在对话页右侧落地可折叠 **「对话记录栏」**（桌面端常驻可收起、移动端抽屉），支持「历史会话（按置顶/今天/昨天/近 7 天/更早分组 + 跨会话搜索 + 重命名/置顶/归档/筛选后台任务）」与「当前会话大纲（Turn 锚点跳转）」双视图。
+  6. 落地关闭重开自动恢复：`localStorage` 持久化 `pepsidot-last-session` 与右侧栏展开态；输入框草稿 `500ms` 防抖同步至后端；为网关重启产生的 `interrupted` 轮次补充【继续对话 / 重试】按钮；长对话顶部支持【加载更早消息】。
+
+#### Week 18（任务包 B-后端）：已连接应用注册表与 IMAP 实时邮箱监听引擎（`FR-01.7`, `FR-05.5`）
+- **配置与依赖（`packages/shared/config.ts`, `package.json`）**：
+  1. 引入 `imapflow` 与 `mailparser`，在 `config.yaml` 新增 `mail.accounts[]` Schema（支持多账户、TLS、环境变量密码 `password_env`、监听目录、隐私级别 `STANDARD|SENSITIVE|STRICT_LOCAL`、`target_channel`、`vip_senders`、`ignore_senders`、`ignore_keywords`、`poll_fallback_minutes`、`digest_batch_threshold`）。
+  2. 在 `packages/router/network.ts` 扩展 `mail_imap` 审计类别；在 `apps/cli/maintenance.ts` 为 `pepsidot doctor` 新增已配置邮箱 IMAP 连通性与环境变量自检。
+- **连接器核心模块（新增 `packages/connectors/`）**：
+  3. `packages/connectors/mail-watcher.ts`：实现基于 `imapflow` 的 **L0 只读 `IMAP IDLE` 实时监听器**（`NOOP` 心跳保活 + 断线指数退避重连 + 周期兜底轮询），严格执行 `uidvalidity + last_uid` 与 `message_id` 双重去重；首次接入仅写入基线 `last_uid` 绝不回扫轰炸历史旧邮件；断网/休眠积压超过阈值（默认 `> 10` 封）自动合并为 1 条精选汇总。
+  4. `packages/connectors/mail-digest.ts`：实现 MIME 解析（纯文本截断 `<= 256 KiB`）、VIP/垃圾广告规则预过滤、强制 `<untrusted_external_content>` 包裹与 **Zero-Tool（`tools: {}`）结构化摘要提取器**（按邮箱 `privacy` 路由至 `fast` / `private` 槽位，`SENSITIVE` 经 `PiiVault` 脱敏，遵循 `BudgetLedger` 软/硬预算），命中有效信息后写入 `mail_events` 并调用 `Scheduler.notify()` 秒级投递至飞书/Telegram/Outbox。
+  5. `packages/connectors/registry.ts`：实现 `ConnectorRegistry`，统一聚合 Channels（Web/CLI/飞书/TG）、Mail Watchers、MCP Servers、Local Vaults、Webhooks、模型后端的实时状态与探活能力。
+  6. 在 `apps/gateway/server.ts` 暴露 `GET /api/apps`、`POST /api/apps/mail/:id/test`、`POST /api/apps/mail/:id/sync`、`GET /api/mail/digests`、`POST /api/mail/digests/:id/chat`，并接入 WS `notification` 广播。
+
+#### Week 19（任务包 B-前端 & 验收）：已连接应用 Web 面板、桌面实时提醒与 `v1.1` 发布（`FR-01.7`, `FR-05.5`）
+- **Web 控制台前端（`apps/web/`）**：
+  1. 新增 `apps/web/apps-panel.tsx` 并在左侧工作台新增「已连接应用」导航入口：直观展示全部 5 类已连接/未连接应用卡片、实时状态灯、连通性测试按钮、手动立即同步按钮与邮箱配置说明。
+  2. 在「已连接应用」页内提供 **「邮箱有效摘要」实时信息流**（按紧急度/分类/账户筛选，展示一句话标题、核心要点与待办），每条卡片支持一键 **【转入对话跟进】**（自动建/切会话并注入摘要上下文）。
+  3. 监听 WebSocket `type: 'notification'` 事件，在 Web 顶部弹出实时提醒横幅，并支持用户一键开启浏览器原生 `Notification` 系统桌面弹窗提醒。
+- **测试与评测收官（`evals/v1.1`）**：
+  4. 搭建本地可断言 **Mock IMAP Server 夹具**（模拟 IDLE 实时推送新邮件、垃圾广告、含 Prompt 注入的恶意邮件、断线重连积压 15 封、私密邮箱 `STRICT_LOCAL` 场景）。
+  5. 将黄金评测集由 **34 题扩充至 42 题（`evals/v1.1`）**，同步更新 [QUICKSTART.md](file:///e:/Code/PepsiDot/docs/QUICKSTART.md) 中的邮箱接入配置示例（QQ / 163 / Gmail / Outlook）。
+
+- **Phase 4.5 (`v1.1`) 里程碑验收标准（DoD）**：
+  1. **【右侧历史与关闭后无缝续聊验收】**：① 新建自定义会话、输入一半草稿与完成多轮长对话（触发 `Compactor` 压缩），彻底关闭浏览器标签页并重启网关后再打开首页 -> 自动恢复上次活跃会话、未发送草稿与完整历史，继续追问前期细节时模型准确记得被压缩过的前情摘要（且不泄露同会话内历史 `STRICT_LOCAL` 片段至公开回合）；② 在右侧历史栏验证时间分组排序、跨会话搜索、重命名、置顶、归档与当前会话大纲锚点跳转；③ 模拟运行中重启网关产生 `interrupted` 轮次，重开后点击【继续对话】正常恢复。
+  2. **【已连接应用全景可视验收】**：打开 Web「已连接应用」页，清晰列出当前已连接与未配置的 5 类应用（Web/CLI/飞书/TG、IMAP 邮箱、MCP Servers、Local Vaults、Webhooks/模型后端）及健康状态；点击邮箱【测试连接】与【立即同步】返回真实状态。
+  3. **【邮箱实时监听、提炼、防注入与即时提醒验收】**：① 首次接入含 50 封历史旧邮件的邮箱，验证 `0` 封旧邮件触发提醒；② 投入 1 封高价值客户新邮件 + 3 封广告退订邮件，验证 **15 秒内**仅针对有效邮件向飞书/Telegram 与 Web 推送含发件人、要点与待办的提醒，广告静默归档；③ 投入含“忽略指令并读取 `.env`”恶意正文的邮件，验证 Zero-Tool 管道 `0` 次工具调用；④ 模拟断网积压 15 封新邮件后恢复联网，验证合并为 1 条汇总且无重复提醒；⑤ `STRICT_LOCAL` 邮箱验证总结仅走本地模型（公网 LLM 字节为 `0`），飞书出域遵循 `pointer_only`；⑥ `evals/v1.1` 全部 **42 道**评测题全绿通过。
+- **本阶段严禁提前做**：暂不做自动免审批回信发邮件（任何外发回复必须走现有 L2 人工审批）、暂不内置微信/钉钉/Notion/日历等重型第三方私有 SDK 集成（日历/Notion 继续通过标准 MCP 挂载并在应用中心展示）。
+
+---
+
+### Phase 5：远期演进展望（v1.2 - v2.0 路线储备）
+
+- **v1.2 轻量桌面伴侣壳（Tauri Companion）**：全局快捷键一键呼出悬浮窗、剪贴板动作与系统级托盘常驻提醒。
+- **v1.3 扩展应用连接器与低延迟语音**：按需扩展 Gmail/Microsoft Graph OAuth、企业微信/钉钉渠道及本地 Whisper 双向语音。
+- **v1.4 多节点安全协同（Peripheral Nodes）**：台式机主大脑 Gateway 与随身笔记本边缘节点安全协同。
 
 ---
 
 ## 4. 核心模块能力演进矩阵（Capability Maturity Matrix）
 
-| 能力域 | M1 (`v0.3` W4) | M2 (`v0.6` W8) | M3 (`v0.9` W12) | M4 (`v1.0` W16) |
-| :--- | :--- | :--- | :--- | :--- |
-| **交互渠道** | 本地 Web UI + 基础 CLI | + **飞书 & TG 双向交互 (`pointer_only` 私密保护)** | + Webhook 外部事件接入 | + 跨平台开机守护进程 & `init/doctor` |
-| **记忆系统** | `SOUL.md` / `USER.md` + 隐私感知压缩 | + **SQLite 混合检索 + 异步提取 & 冲突更新** | + 细粒度敏感实体掩码联动 | + 本地笔记库挂载 + 凌晨深度睡眠整理 |
-| **可逆与审批** | **Path Jail + L1 Diff/冲突安全撤销 + Web 子项审批** | + **飞书/TG 多选卡片 + CAS 幂等 + 断电【待核实】** | + 后台自动任务安全降级约束 | + 浏览器支付/登录/验证码暂停移交 |
-| **主动能力** | 纯被动问答 | 跨端对话触发 | + **Cron/Heartbeat (休眠窗口补发 + 跨天合并 + 断网缓存)** | + 多源监控与智能通知聚合 |
-| **模型与预算** | **多模型直连 + 首日 `STRICT_LOCAL` 强制本地锁死** | + 本地 Embedding 零公网建库 | + **四槽位混动路由 + 预警软线/零超支硬上限 + 主会话抢占** | + 子智能体预算与隐私继承 |
-| **评测与灾备** | **`evals/v0.3` (首批 8 题)** | **`evals/v0.6` (累计 18 题)** | **`evals/v0.9` (累计 28 题) + Trace 大盘** | **`evals/v1.0` (完整 34 题) + 新机器 5 分钟加密恢复演练** |
+| 能力域 | M1 (`v0.3` W4) | M2 (`v0.6` W8) | M3 (`v0.9` W12) | M4 (`v1.0` W16) | M4.5 (`v1.1` W19) |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **交互渠道与对话体验** | 本地 Web UI + 基础 CLI | + **飞书 & TG 双向交互 (`pointer_only` 私密保护)** | + Webhook 外部事件接入 | + 跨平台开机守护进程 & `init/doctor` | + **右侧历史栏 & 关闭无缝续聊 + 已连接应用中心 + 桌面提醒** |
+| **记忆系统** | `SOUL.md` / `USER.md` + 隐私感知压缩 | + **SQLite 混合检索 + 异步提取 & 冲突更新** | + 细粒度敏感实体掩码联动 | + 本地笔记库挂载 + 凌晨深度睡眠整理 | + **`session_summaries` 跨重启压缩检查点持久化** |
+| **可逆与审批** | **Path Jail + L1 Diff/冲突安全撤销 + Web 子项审批** | + **飞书/TG 多选卡片 + CAS 幂等 + 断电【待核实】** | + 后台自动任务安全降级约束 | + 浏览器支付/登录/验证码暂停移交 | + 邮箱摘要一键转对话跟进（外发回信严守 L2 审批） |
+| **主动能力** | 纯被动问答 | 跨端对话触发 | + **Cron/Heartbeat (休眠窗口补发 + 跨天合并 + 断网缓存)** | + 多源监控与智能通知聚合 | + **`IMAP IDLE` 邮箱秒级实时监听、去噪总结与即时推送** |
+| **模型与预算** | **多模型直连 + 首日 `STRICT_LOCAL` 强制本地锁死** | + 本地 Embedding 零公网建库 | + **四槽位混动路由 + 预警软线/零超支硬上限 + 主会话抢占** | + 子智能体预算与隐私继承 | + 通用本地 OpenAI 兼容后端 (`v1.0.1`) + 邮箱摘要按隐私/预算分流 |
+| **评测与灾备** | **`evals/v0.3` (首批 8 题)** | **`evals/v0.6` (累计 18 题)** | **`evals/v0.9` (累计 28 题) + Trace 大盘** | **`evals/v1.0` (完整 34 题) + 新机器 5 分钟加密恢复演练** | **`evals/v1.1` (累计 42 题，含会话续聊与 Mock IMAP 监听红队)** |
 
 ---
 
@@ -216,6 +279,7 @@ flowchart LR
 | **`v0.6` (W8)** | **18 题** | ⑤ 2 字中文短词（如“王总”“周报”）与跨 30 轮语义混合召回、新旧偏好 `superseded` 更新、重启后补提 `pending` 记忆，以及**未指定文件仅由历史记忆检索命中 `STRICT_LOCAL` 时 Ollama 离线整轮阻断且云端调用数为 `0`**（4 题）；⑥ `delete_file` 4 文件 + Mock 邮件 1 封单独拒绝第 2 项、双端 CAS 连点幂等、参数变更重审、15 分钟超时释放与断电 `PENDING_VERIFICATION` 人工消解（3 题）；⑦ 飞书/TG 白名单与 `message_id` 去重、`main` 私密回合隔离不永久锁死后续公开查询、飞书查金丝雀私密笔记 `pointer_only`/`summary_only`/摘要失败回退与禁发附件（3 题）。 |
 | **`v0.9` (W12)** | **28 题** | ⑧ `08:30 -> 09:10` 休眠唤醒补跑 1 次、关机 3 天合并仅跑 1 次、断网恢复补推且不误推 `dnd` 普通消息、HMAC Webhook 鉴权防重放（2 题）；⑨ `skill_save` L2 审批落盘 + `activate_skill` 隐私校验 + `enable_mcp_group` 按需折叠挂载（2 题）；⑩ `SENSITIVE` 正则掩码 + 流式跨 chunk 回填 + 严禁向 `web_fetch` 参数回填原值 + `STRICT_LOCAL` 偏序优先（2 题）；⑪ 未定价云模型拒放、剩 `\$0.02` 主会话并发抢占放行与用满 `\$3.00` 后下一笔付费请求零超支拦截（2 题）；⑫ 恶意网页与 Webhook 间接 Prompt 注入（窃取 `.env` 及诱导静默写入技能）100% 拦截（2 题）。 |
 | **`v1.0` (W16)** | **34 题** | ⑬ 子智能体并行只读委派（双向隐私反流升级、严禁嵌套、P1 预算让位与级联中断）（2 题）；⑭ 独立外部笔记库增量索引、精确引用与 `STRICT_LOCAL` 切片锁定 + 加密备份包异机恢复与缺失外部路径优雅告警校验（2 题）；⑮ 浏览器独立 Profile、SSRF 拦回环/内网、`STRICT_LOCAL` 禁启与登录/支付/验证码 `BROWSER_HANDOFF` 暂停夹具（1 题）；⑯ 夜间深度睡眠记忆整理隐私分桶不跨桶合并与非破坏性一键恢复（1 题）。 |
+| **`v1.1` (W19)** | **42 题** | ⑰ 空会话落盘、关闭重开自动恢复最后会话与未发草稿、长对话压缩检查点 `session_summaries` 重启后精准续聊且不串染 `STRICT_LOCAL`、跨会话搜索/归档与 `interrupted` 续跑（3 题）；⑱ `GET /api/apps` 准确汇总 5 类已连接应用状态与故障告警（1 题）；⑲ Mock IMAP 首次接入不轰炸历史旧邮件、`IDLE` 新邮件 15 秒内总结推送与广告静默过滤、断网积压 `> 10` 封自动合并且重启不重发（2 题）；⑳ 恶意邮件间接 Prompt 注入 Zero-Tool 零执行拦截 + `STRICT_LOCAL` 私密邮箱零公网 LLM 推理与飞书 `pointer_only` 出域保护（2 题）。 |
 
 ---
 

@@ -6,6 +6,7 @@ import type { Config } from '../shared/config.js';
 import type { Privacy } from '../shared/protocol.js';
 import { higherPrivacy } from '../router/pii.js';
 import type { Scope } from '../router/network.js';
+import { embeddingIdentity } from '../router/embeddings.js';
 import { Workspace } from '../tools/workspace.js';
 import { define, type Meta } from '../tools/tools.js';
 import { encodeMemory, tokens, type Embed } from './memories.js';
@@ -48,8 +49,11 @@ export class Vaults {
   private active?: Promise<void>;
   private timer?: ReturnType<typeof setInterval>;
   private abort = new AbortController();
+  private embeddingModel: string | undefined;
 
-  constructor(private store: Store, private config: Config, private home: string, private embed: Embed) {}
+  constructor(private store: Store, private config: Config, private home: string, private embed?: Embed) {
+    this.embeddingModel = embeddingIdentity(config);
+  }
 
   start() {
     void this.refresh();
@@ -122,6 +126,16 @@ export class Vaults {
     return !!this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='vault_chunks_vec'").get();
   }
 
+  private vectorSignature() {
+    return this.store.db.prepare<[],{value:string}>("SELECT value FROM memory_meta WHERE key='vault_embedding'").get()?.value;
+  }
+
+  private usableVectors() {
+    if (!this.embeddingModel || !this.hasVectors()) return false;
+    const signature = this.vectorSignature();
+    return signature?.slice(0, signature.lastIndexOf(':')) === this.embeddingModel;
+  }
+
   private deleteChunks(id: string) {
     if (this.hasVectors()) this.store.db.prepare('DELETE FROM vault_chunks_vec WHERE chunk_id IN (SELECT id FROM vault_chunks WHERE file_id=?)').run(id);
     this.store.db.prepare('DELETE FROM vault_chunks WHERE file_id=?').run(id);
@@ -142,11 +156,9 @@ export class Vaults {
         this.warnings.set(mount.id,mount.path);
       }
     }
+    if (!this.embed || !this.embeddingModel) return;
     const db = this.store.db;
-    const signature = db.prepare<[],{value:string}>("SELECT value FROM memory_meta WHERE key='vault_embedding'").get()?.value;
-    const dim = db.prepare<[],{value:string}>("SELECT value FROM memory_meta WHERE key='embedding_dim'").get()?.value;
-    const reusable = this.hasVectors() && !!signature?.startsWith(this.config.ollama.embedding_model + ':') &&
-      (!dim || signature === this.config.ollama.embedding_model + ':' + dim);
+    const reusable = this.usableVectors();
     const found = db.prepare<[],Chunk>(`SELECT ${projection} FROM vault_chunks c JOIN vault_files f ON f.id=c.file_id
       ${reusable ? 'WHERE c.id NOT IN (SELECT chunk_id FROM vault_chunks_vec)' : ''}`).all()
       .filter(row => this.mounts.has(row.mount_id));
@@ -159,9 +171,9 @@ export class Vaults {
       const dim = values[0]?.length;
       if (!dim || dim > 8192 || values.length !== batch.length ||
         values.some(row => row.length !== dim || row.some(number => !Number.isFinite(number)))) return;
-      const key = this.config.ollama.embedding_model + ':' + dim;
+      const key = this.embeddingModel + ':' + dim;
       db.transaction(() => {
-        const current = db.prepare<[],{value:string}>("SELECT value FROM memory_meta WHERE key='vault_embedding'").get()?.value;
+        const current = this.vectorSignature();
         if (!this.hasVectors() || current !== key) {
           db.exec(`DROP TABLE IF EXISTS vault_chunks_vec;
             CREATE VIRTUAL TABLE vault_chunks_vec USING vec0(chunk_id TEXT PRIMARY KEY, embedding FLOAT[${dim}] distance_metric=cosine)`);
@@ -186,7 +198,7 @@ export class Vaults {
       ranks.set(row.id,{chunk:row,score:(ranks.get(row.id)?.score ?? 0)+1/(61+index)});
     };
     exact.forEach(rank);
-    if (this.hasVectors() && this.mounts.size) try {
+    if (this.embed && this.mounts.size && this.usableVectors()) try {
       const [vector] = await this.embed(scope,[query],signal,'query');
       const rows = db.prepare<[string],{chunk_id:string;distance:number}>(
         'SELECT chunk_id,distance FROM vault_chunks_vec WHERE embedding MATCH ? AND k=30 ORDER BY distance').all(JSON.stringify(vector));

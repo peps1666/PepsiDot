@@ -6,12 +6,41 @@ import { z } from 'zod';
 
 const hostAbsolute = (value: string) => posix.isAbsolute(value) || win32.isAbsolute(value);
 
-const localOrigin = z.url().refine(value => {
+export const isLoopback = (hostname: string) => ['127.0.0.1', '[::1]', 'localhost'].includes(hostname);
+export const isPrivateLan = (hostname: string) => /^(?:10\.\d+|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d+\.\d+$/.test(hostname);
+
+export function localEndpoint(value: string) {
   const url = new URL(value);
-  return ['http:', 'https:'].includes(url.protocol) &&
-    ['127.0.0.1', '[::1]', 'localhost'].includes(url.hostname) &&
-    !url.username && !url.password && url.pathname === '/' && !url.search && !url.hash;
-}, '本地 Ollama 必须配置为回环地址');
+  if (url.hostname === 'localhost') url.hostname = '127.0.0.1';
+  return url;
+}
+
+const httpUrl = z.url().refine(value => {
+  const url = URL.parse(value);
+  return !!url && ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password && !url.search && !url.hash;
+}, '本地端点需要 HTTP(S) 地址，且不能包含凭证、查询字符串或片段');
+const localOrigin = httpUrl.refine(value => {
+  const url = URL.parse(value);
+  return !!url && isLoopback(url.hostname) && url.pathname === '/';
+}, '旧 Ollama 配置必须使用回环地址');
+
+const keyEnv = z.string().regex(/^[A-Z][A-Z0-9_]+$/);
+const ollamaModel = z.string().regex(/^[\w.:-]+$/).refine(value => !/[-:]cloud(?::|$)/i.test(value));
+const compatibleModel = z.string().min(1);
+const openaiBackend = z.object({
+  provider: z.literal('openai_compatible'), base_url: httpUrl, model: compatibleModel,
+  api_key_env: keyEnv.optional(), allow_private_lan: z.boolean().default(false),
+});
+const ollamaBackend = z.object({
+  provider: z.literal('ollama'), model: ollamaModel, allow_private_lan: z.boolean().default(false),
+});
+function checkLocalEndpoint(value: string, allowPrivateLan: boolean, context: z.RefinementCtx, path: string, rootOnly: boolean) {
+  const url = URL.parse(value);
+  if (!url || (rootOnly && url.pathname !== '/') ||
+    !(isLoopback(url.hostname) || (allowPrivateLan && isPrivateLan(url.hostname)))) {
+    context.addIssue({ code: 'custom', path: [path], message: '本地端点必须为回环地址或显式授权的 RFC1918 私网 IP' });
+  }
+}
 
 const mcpServer = z.object({
   name: z.string().regex(/^[a-z][a-z0-9_]{0,19}$/),
@@ -32,11 +61,14 @@ const mcpServer = z.object({
 const cloudModel = z.object({
   provider: z.enum(['openai', 'anthropic', 'gemini', 'deepseek']),
   model: z.string().min(1),
-  key_env: z.string().regex(/^[A-Z][A-Z0-9_]+$/),
+  key_env: keyEnv,
 });
-const modelChoice = z.union([cloudModel, z.object({
-  provider: z.literal('ollama'), model: z.string().regex(/^[\w.:-]+$/).refine(value => !/[-:]cloud(?::|$)/i.test(value)),
-})]);
+const localChoice = z.discriminatedUnion('provider', [
+  z.object({ provider: z.literal('ollama'), model: ollamaModel }),
+  z.object({ provider: z.literal('local_openai'), model: compatibleModel }),
+]);
+const modelChoice = z.union([cloudModel, localChoice]);
+export const isLocalModel = (provider: string) => provider === 'ollama' || provider === 'local_openai';
 const slot = z.object({ primary: modelChoice, fallback: z.array(modelChoice).default([]) });
 const timezone = z.string().refine(value => {
   try { new Intl.DateTimeFormat('en', { timeZone: value }); return true; } catch { return false; }
@@ -44,7 +76,34 @@ const timezone = z.string().refine(value => {
 const clock = z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/);
 const target = z.enum(['web', 'all_im', 'feishu', 'telegram']);
 
+export const mailAccount = z.strictObject({
+  id: z.string().regex(/^[a-z0-9][a-z0-9_-]{0,31}$/),
+  label: z.string().trim().min(1).max(80),
+  protocol: z.literal('imap').default('imap'),
+  host: z.string().regex(/^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/i),
+  port: z.number().int().min(1).max(65535).default(993),
+  tls: z.literal(true).default(true),
+  username: z.string().min(1),
+  password_env: keyEnv.optional(),
+  access_token_env: keyEnv.optional(),
+  folders: z.array(z.string().min(1).max(255)).min(1).max(20)
+    .refine(folders => new Set(folders.map(folder => folder.toLowerCase())).size === folders.length).default(['INBOX']),
+  privacy: z.enum(['STANDARD','SENSITIVE','STRICT_LOCAL']).default('STANDARD'),
+  target_channel: target.default('all_im'),
+  poll_fallback_minutes: z.number().min(0.1).max(60).default(5),
+  digest_batch_threshold: z.number().int().min(1).max(100).default(10),
+  vip_senders: z.array(z.string().min(1)).default([]),
+  ignore_senders: z.array(z.string().min(1)).default([]),
+  ignore_keywords: z.array(z.string().min(1)).default([]),
+}).refine(account => Boolean(account.password_env) !== Boolean(account.access_token_env),
+  '邮箱账户需设置 password_env 或 access_token_env 其中一项');
+export type MailAccount = z.infer<typeof mailAccount>;
+
 export const configSchema = z.object({
+  mail: z.strictObject({
+    accounts: z.array(mailAccount).refine(accounts => new Set(accounts.map(account => account.id)).size === accounts.length,
+      '邮箱账户 ID 必须唯一').default([]),
+  }).default({ accounts: [] }),
   port: z.number().int().min(1).max(65535).default(19280),
   workspace: z.string().default('workspace'),
   max_steps: z.number().int().min(1).max(100).default(25),
@@ -63,6 +122,15 @@ export const configSchema = z.object({
       '请指定 Ollama 本机运行的模型标签').default('qwen3:4b'),
     embedding_model: z.string().regex(/^[\w.:-]+$/).refine(model => !/[-:]cloud(?::|$)/i.test(model)).default('nomic-embed-text'),
   }).default({ url: 'http://127.0.0.1:11434', model: 'qwen3:4b', embedding_model: 'nomic-embed-text' }),
+  local_llm: z.discriminatedUnion('provider', [openaiBackend, ollamaBackend.extend({ base_url: httpUrl })])
+    .superRefine((entry, context) => checkLocalEndpoint(entry.base_url, entry.allow_private_lan, context, 'base_url', entry.provider === 'ollama'))
+    .optional(),
+  local_embedding: z.discriminatedUnion('provider', [openaiBackend, ollamaBackend.extend({ url: httpUrl }),
+    z.object({ provider: z.literal('none') }),
+  ]).superRefine((entry, context) => {
+    if (entry.provider === 'ollama') checkLocalEndpoint(entry.url, entry.allow_private_lan, context, 'url', true);
+    if (entry.provider === 'openai_compatible') checkLocalEndpoint(entry.base_url, entry.allow_private_lan, context, 'base_url', false);
+  }).optional(),
   strict_local_channel_egress: z.enum(['pointer_only','summary_only','allow_full']).default('pointer_only'),
   confirm_strict_local_egress: z.boolean().default(false),
   channels: z.object({
@@ -71,8 +139,7 @@ export const configSchema = z.object({
   }).default({}),
   cloud: cloudModel.optional(),
   slots: z.object({ main: slot.optional(), fast: slot.optional(), heartbeat: slot.optional(),
-    private: z.object({ primary: z.object({ provider: z.literal('ollama'), model: z.string().regex(/^[\w.:-]+$/)
-      .refine(value => !/[-:]cloud(?::|$)/i.test(value)) }), fallback: z.array(modelChoice).default([]) }).optional() }).default({}),
+    private: z.object({ primary: localChoice, fallback: z.array(modelChoice).default([]) }).optional() }).default({}),
   pricing: z.record(z.string(), z.object({ input_per_1m: z.number().nonnegative(), output_per_1m: z.number().nonnegative(),
     cached_input_per_1m: z.number().nonnegative().optional() })).default({}),
   budget: z.object({
@@ -89,7 +156,13 @@ export const configSchema = z.object({
     executable: z.string().refine(hostAbsolute, '命令需要绝对可执行文件路径'),
     args: z.array(z.string()).default([]),
   })).default({}),
-});
+}).transform(config => ({
+  ...config,
+  local_llm: config.local_llm ?? { provider: 'ollama' as const, base_url: config.ollama.url,
+    model: config.ollama.model, allow_private_lan: false },
+  local_embedding: config.local_embedding ?? { provider: 'ollama' as const, url: config.ollama.url,
+    model: config.ollama.embedding_model, allow_private_lan: false },
+}));
 
 export type Config = z.infer<typeof configSchema>;
 export type McpConfig = Config['mcp'][number];

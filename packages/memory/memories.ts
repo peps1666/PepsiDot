@@ -32,7 +32,7 @@ export function encodeMemory(value: unknown) {
 
 export class Memories {
   private embeddingChecked = false;
-  constructor(private store: Store, private model: string, private embed: Embed) {
+  constructor(private store: Store, private model: string | undefined, private embed?: Embed) {
     load(store.db);
   }
 
@@ -57,6 +57,7 @@ export class Memories {
   }
 
   async vector(scope: Scope, texts: string[], signal: AbortSignal, purpose: 'document' | 'query' = 'document') {
+    if (!this.embed || !this.model) return;
     try {
       const values = await this.embed(scope, texts, signal, purpose);
       if (values.length !== texts.length || !values[0]?.length || values[0].length > 8192 ||
@@ -92,6 +93,7 @@ export class Memories {
   }
 
   async rebuild(signal: AbortSignal) {
+    if (!this.embed || !this.model) return;
     const db = this.store.db;
     if (!this.embeddingChecked) {
       const first = db.prepare<[], MemoryRecord>(

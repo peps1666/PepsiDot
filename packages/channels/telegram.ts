@@ -12,9 +12,17 @@ export function telegramKeyboard(ticket: Ticket, selected: Set<string>) {
 
 export function telegramAdapter(owner: string, token: string): ChannelAdapter {
   const bot = new Bot(token);
+  let status: ReturnType<NonNullable<ChannelAdapter['status']>> = 'configured';
   const cards = new Map<string, { ticket: Ticket; selected: Set<string> }>();
   return {
     channel: 'telegram', owner,
+    status: () => status,
+    test: async () => {
+      const response = await fetch('https://api.telegram.org/bot' + token + '/getMe', {
+        redirect:'error', signal:AbortSignal.timeout(6000),
+      });
+      return response.ok && (await response.json() as { ok?: boolean }).ok === true;
+    },
     start(handlers) {
       bot.on('message', ctx => {
         if (ctx.chat.type !== 'private' || String(ctx.from.id) !== owner) return;
@@ -57,8 +65,10 @@ export function telegramAdapter(owner: string, token: string): ChannelAdapter {
         }
       });
       bot.catch(() => console.error('PepsiDot Telegram 消息处理失败'));
-      void bot.start({ allowed_updates: ['message', 'callback_query'] }).catch(() => console.error('PepsiDot Telegram 长轮询失败'));
-      return async () => { if (bot.isRunning()) await bot.stop(); };
+      status = 'connecting';
+      void bot.start({ allowed_updates: ['message', 'callback_query'], onStart: () => { status = 'connected'; } })
+        .catch(() => { status = 'error'; console.error('PepsiDot Telegram 长轮询失败'); });
+      return async () => { if (bot.isRunning()) await bot.stop(); status = 'configured'; };
     },
     async send(payload) {
       if ('text' in payload) {

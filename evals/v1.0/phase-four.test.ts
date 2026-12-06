@@ -147,7 +147,7 @@ test('30 v4 独立 Vault 支持 CJK、向量、精确引用、增量更新与目
   });
   await g.vaults.refresh();
   expect(g.vaults.warnings.get('missing')).toContain('absent');
-  expect(g.store.db.pragma('user_version',{simple:true})).toBe(4);
+  expect(g.store.db.pragma('user_version',{simple:true})).toBe(5);
   expect(g.store.db.prepare('SELECT count(*) AS count FROM vault_chunks_vec').get()).toEqual({count:1});
   expect(g.memories.list()).toEqual([]);
   await send(g,'查观测');
@@ -348,7 +348,7 @@ test('34 CLI 在线加密导出和空目录恢复保留对话、混合记忆、�
       try { state = await (await fetch(gatewayPort+'/api/health')).json(); }
       catch { await delay(150); }
     }
-    expect(state).toMatchObject({pid:worker.pid,version:'1.0.0'});
+    expect(state).toMatchObject({pid:worker.pid,version:'1.1.0'});
     expect((await (await fetch(gatewayPort+'/api/sessions/main/transcript')).text())).toContain(phrase);
   } finally {
     const exited = once(worker,'exit');

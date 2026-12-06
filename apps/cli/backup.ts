@@ -10,8 +10,8 @@ import { parse, stringify } from 'yaml';
 import { z } from 'zod';
 import { configSchema, type Config } from '../../packages/shared/config.js';
 
-export const version = '1.0.0';
-const schemaVersion = 4;
+export const version = '1.1.0';
+const schemaVersion = 5;
 const magic = Buffer.from('PEPSIDOT1\0');
 const portable = ['config.yaml','SOUL.md','USER.md','HEARTBEAT.md','skills','workspace',
   'data/snapshots','data/trash','data/transcripts'];
@@ -28,8 +28,11 @@ export function environmentNames(config: Config) {
     .flatMap(slot => slot ? [slot.primary,...slot.fallback] : [])];
   return [...new Set([
     ...candidates.flatMap(model => model && 'key_env' in model ? [model.key_env] : []),
+    config.local_llm.provider === 'openai_compatible' ? config.local_llm.api_key_env : undefined,
+    config.local_embedding.provider === 'openai_compatible' ? config.local_embedding.api_key_env : undefined,
     config.channels.telegram?.token_env, config.channels.feishu?.app_secret_env,
     ...Object.values(config.webhooks).map(hook=>hook.secret_env),
+    ...config.mail.accounts.map(account => account.password_env ?? account.access_token_env),
   ].filter((name):name is string => !!name))].sort();
 }
 
