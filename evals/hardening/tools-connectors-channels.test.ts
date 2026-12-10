@@ -180,20 +180,23 @@ test('manual mail sync interrupts reconnect backoff and isolates a poison messag
   expect(db.db.prepare('SELECT last_uid FROM mail_watermarks').pluck().get()).toBe(51);
 });
 
-test('STANDARD mail upgraded by the router retains aliases in the digest and metadata', async () => {
+test.each(['STANDARD', 'SENSITIVE'] as const)('%s mail applies its account privacy to the digest after model masking', async privacy => {
   const phone = '13800138000';
   const engine = new MailDigestEngine({
     async generate(scope, request) {
       const masked = scope.vault!.transform(request.messages);
-      expect(JSON.stringify(masked)).not.toContain(phone);
+      const prompt = JSON.stringify(masked);
+      expect(prompt).toContain('<PHONE_1>');
+      expect(prompt).not.toContain(phone);
       scope.privacy = 'SENSITIVE';
       return { text: JSON.stringify({ ...digest, summary: ['Reach <PHONE_1> or ' + phone] }), calls: [] };
     },
   });
-  const result = await engine.generate(account, { from: 'sender@example.test', subject: 'Call ' + phone,
+  const result = await engine.generate({ ...account, privacy }, { from: 'sender@example.test', subject: 'Call ' + phone,
     body: 'Call ' + phone, attachments: [], listUnsubscribe: false }, AbortSignal.timeout(2000));
-  expect(result).toMatchObject({ privacy_level: 'SENSITIVE', subject: 'Call <PHONE_1>',
-    summary: ['Reach <PHONE_1> or <PHONE_1>'] });
+  const contact = privacy === 'STANDARD' ? phone : '<PHONE_1>';
+  expect(result).toMatchObject({ privacy_level: privacy, subject: 'Call ' + contact,
+    summary: ['Reach ' + contact + ' or ' + contact] });
 });
 
 test('MIME truncation drops the incomplete UTF-8 suffix', async () => {
