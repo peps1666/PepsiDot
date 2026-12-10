@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Hono } from 'hono';
@@ -10,6 +11,7 @@ import type { Consolidator } from '../../packages/memory/consolidation.js';
 import type { FactExtractor } from '../../packages/memory/extractor.js';
 import { memoryDraft, type Memories } from '../../packages/memory/memories.js';
 import type { Store } from '../../packages/memory/store.js';
+import type { Vaults } from '../../packages/memory/vaults.js';
 import type { BudgetLedger } from '../../packages/router/budget.js';
 import { profileNames, type Config } from '../../packages/shared/config.js';
 import { version, type BackgroundTurn, type Event, type Ticket } from '../../packages/shared/protocol.js';
@@ -29,7 +31,9 @@ const assetRoot = fileURLToPath(new URL('../../../apps/web/dist', import.meta.ur
 export type AppDependencies<State extends object> = {
   approval: ApprovalHub;
   publishTicket: (ticket: Ticket) => void;
+  publish: (session: string, event: Event) => void;
   registry: ConnectorRegistry;
+  vaults: Vaults;
   scheduler: Scheduler;
   ledger: BudgetLedger;
   store: Store;
@@ -50,7 +54,7 @@ export type AppDependencies<State extends object> = {
 };
 
 export function createApp<State extends object>({
-  approval, publishTicket, registry, scheduler, ledger, store, state, lane, clients, enqueue,
+  approval, publishTicket, publish, registry, vaults, scheduler, ledger, store, state, lane, clients, enqueue,
   consolidate, extractor, memories, journal, profile, home, workspace, config, options,
 }: AppDependencies<State>) {
   const app = new Hono();
@@ -85,7 +89,7 @@ export function createApp<State extends object>({
   });
 
   app.get('/api/health', c => c.json({ service: 'PepsiDot', pid:process.pid, version, workspace: workspace.root }));
-  registerApps(app, registry);
+  registerApps(app, registry, vaults);
   registerSchedule(app, scheduler);
   app.get('/api/budget', c => c.json(ledger.report()));
   app.get('/api/traces', c => c.json(store.db.prepare(`SELECT turn_id,session,privacy,slot,total_usd,duration_ms,created_at
@@ -100,6 +104,14 @@ export function createApp<State extends object>({
       memories: JSON.parse(recalled_memory_ids_json) });
   });
   registerSessions(app, { store, state, lane, clients, enqueue });
+  app.get('/api/approvals/pending', c => {
+    const tickets = store.db.prepare<[number], {
+      id: string; turn: string; session: string; pendingCount: number; expiresAt: number;
+    }>(`SELECT a.id, a.turn, t.session, count(*) AS pendingCount, a.expires_at AS expiresAt
+      FROM approval_tickets a JOIN turns t ON t.id=a.turn JOIN approval_items i ON i.ticket=a.id
+      WHERE i.status='PENDING' AND a.expires_at>? GROUP BY a.id ORDER BY a.expires_at, a.id`).all(Date.now());
+    return c.json({ count: tickets.length, tickets });
+  });
   app.post('/api/approvals/:id', async c => {
     const id = uuid.parse(c.req.param('id'));
     const selected = z.strictObject({ selected: z.record(uuid, z.string().regex(/^[a-f0-9]{64}$/)) }).parse(await readJson(c.req));
@@ -151,7 +163,18 @@ export function createApp<State extends object>({
     if (!mutation) throw new HttpError(404, '改动不存在');
     if (mutation.status !== 'applied') throw new HttpError(409, '该改动无法撤销');
     const result = journal.undo(id);
-    return c.json(result, 'conflict' in result ? 409 : 200);
+    if ('conflict' in result) return c.json(result, 409);
+    const owner = store.db.prepare<[string], { turn: string; session: string }>(`SELECT m.turn, t.session
+      FROM workspace_mutations m JOIN turns t ON t.id=m.turn WHERE m.id=?`).get(id);
+    if (owner) publish(owner.session, { type: 'mutation', turn: owner.turn, mutation: result.mutation });
+    return c.json(result);
+  });
+  const heartbeatFile = join(home, 'HEARTBEAT.md');
+  app.get('/api/heartbeat', c => c.json({ name: 'HEARTBEAT.md', text: readFileSync(heartbeatFile, 'utf8') }));
+  app.put('/api/heartbeat', async c => {
+    const { text } = profileText.parse(await readJson(c.req));
+    atomicWrite(heartbeatFile, text);
+    return c.json({ saved: true });
   });
   app.get('/api/profiles', c => c.json(Object.fromEntries(profileNames.map(name => [name, profile(name)]))));
   app.put('/api/profiles/:name', async c => {

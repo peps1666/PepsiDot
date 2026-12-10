@@ -2,9 +2,68 @@ import { randomUUID } from 'node:crypto';
 import type { Hono } from 'hono';
 import { z } from 'zod';
 import { privateSession } from '../../packages/channels/hub.js';
+import type { Store } from '../../packages/memory/store.js';
+import type { Event, Message } from '../../packages/shared/protocol.js';
 import type { AppDependencies } from './app.js';
 import { readJson } from './http-error.js';
 import { message, queryText, sessionName, uuid } from './validation.js';
+
+function codeBlock(text: string, language = '') {
+  const preview = text.length > 2000 ? text.slice(0, 2000) + '\n…' : text;
+  const fence = '`'.repeat(Math.max(3, ...Array.from(preview.matchAll(/`+/g), match => match[0].length + 1)));
+  return `${fence}${language}\n${preview}\n${fence}`;
+}
+
+function markdownTranscript(title: string, rows: ReturnType<Store['transcript']>) {
+  const turns = new Map<string, typeof rows>();
+  for (const row of rows) {
+    const turn = turns.get(row.turn);
+    if (turn) turn.push(row);
+    else turns.set(row.turn, [row]);
+  }
+  const sections = ['# ' + title.replace(/\s+/g, ' ')];
+  let number = 0;
+  for (const turn of turns.values()) {
+    sections.push(`## Turn ${++number} · ${turn[0].at}`);
+    let streamed = '';
+    const flush = () => {
+      if (streamed.trim()) sections.push('### Assistant\n\n' + streamed);
+      streamed = '';
+    };
+    const hasUser = turn.some(row => row.kind === 'message' && (row.body as Message).role === 'user');
+    const results = new Set(turn.flatMap(row => {
+      const body = row.body as Event;
+      return row.kind === 'event' && body.type === 'tool_result' ? [body.call.id] : [];
+    }));
+    for (const row of turn) {
+      if (row.kind === 'message') {
+        const body = row.body as Message;
+        if (body.role === 'user') {
+          flush();
+          sections.push('### User\n\n' + body.text);
+        }
+        if (body.role === 'assistant') {
+          if (body.text.trim()) sections.push('### Assistant\n\n' + body.text);
+          else flush();
+          streamed = '';
+        }
+        if (body.role === 'tool' && !results.has(body.call.id)) {
+          flush();
+          sections.push(`**Tool · ${body.call.name}**\n\n${codeBlock(body.text)}`);
+        }
+      } else {
+        const event = row.body as Event;
+        if (event.type === 'delta') streamed += event.text;
+        if (event.type === 'tool') flush();
+        if (event.type === 'tool_result') sections.push(`**Tool · ${event.call.name}**\n\n${codeBlock(event.text)}`);
+        if (event.type === 'mutation') sections.push(`**Diff · ${event.mutation.path}**\n\n${codeBlock(event.mutation.diff, 'diff')}`);
+        if (!hasUser && (event.type === 'start' || event.type === 'steer')) sections.push('### User\n\n' + event.text);
+      }
+    }
+    flush();
+  }
+  return sections.join('\n\n') + '\n';
+}
 
 export function registerSessions<State extends object>(app: Hono, {
   store, state, lane, clients, enqueue,
@@ -35,12 +94,16 @@ export function registerSessions<State extends object>(app: Hono, {
   });
   app.delete('/api/sessions/:session', c => {
     const id = sessionName.parse(c.req.param('session'));
+    if (!store.sessions.get(id)) return c.json({ error: '会话不存在' }, 404);
     if (c.req.query('purge') === '1') {
       if (lane.busy(id)) return c.json({ error: '请等待当前会话完成' }, 409);
       store.sessions.purge(id);
       if (id === 'main') store.sessions.create(id);
       for (const [socket,session] of clients) if (session === id) socket.close();
-    } else store.sessions.patch(id, { archived: 1 });
+    } else {
+      if (id === 'main') return c.json({ error: '主会话无法归档' }, 409);
+      store.sessions.patch(id, { archived: 1 });
+    }
     return c.json({ deleted: true });
   });
   app.get('/api/sessions/:session/history', c => {
@@ -66,8 +129,14 @@ export function registerSessions<State extends object>(app: Hono, {
   app.get('/api/sessions/:session/transcript', c => {
     const session = sessionName.parse(c.req.param('session'));
     const transcript = store.transcript(session, queryText.parse(c.req.query('q')));
+    const filename = session.replaceAll(':','-');
+    if (c.req.query('format') === 'md') {
+      c.header('Content-Type', 'text/markdown; charset=utf-8');
+      c.header('Content-Disposition', `attachment; filename="${filename}.md"`);
+      return c.body(markdownTranscript(store.sessions.get(session)?.title ?? session, transcript));
+    }
     c.header('Content-Type', 'application/x-ndjson; charset=utf-8');
-    c.header('Content-Disposition', `attachment; filename="${session.replaceAll(':','-')}.jsonl"`);
+    c.header('Content-Disposition', `attachment; filename="${filename}.jsonl"`);
     return c.body(transcript.map(row => JSON.stringify(row) + '\n').join(''));
   });
   app.post('/api/sessions/:session/chat', async c => {

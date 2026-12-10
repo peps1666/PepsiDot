@@ -74,7 +74,9 @@ async function uninstallStartup(file:string, home:string, port:number) {
 }
 
 export async function daemon(action: string, entry: string, home: string, port: number) {
-  if (!['install','uninstall','status'].includes(action)) throw new Error('用法 pepsidot daemon install | uninstall | status');
+  if (!['install','uninstall','status','restart'].includes(action)) {
+    throw new Error('用法 pepsidot daemon install | uninstall | status | restart');
+  }
   const args = [process.execPath,entry,'gateway-worker','--standalone','--home',home];
   if (process.platform === 'win32') {
     const launcher = join(home,'data','gateway-launch.vbs');
@@ -116,9 +118,28 @@ export async function daemon(action: string, entry: string, home: string, port: 
     }
     if (existsSync(startup)) {
       if (action === 'status') return 'Windows 当前用户启动项已注册 '+startup;
+      if (action === 'restart') {
+        await uninstallStartup(startup,home,port);
+        return daemon('install', entry, home, port);
+      }
       return uninstallStartup(startup,home,port);
     }
     if (action === 'status') return command('schtasks.exe',['/Query','/TN',task,'/V','/FO','LIST']);
+    if (action === 'restart') {
+      command('schtasks.exe',['/Query','/TN',task]);
+      const prior = await health(port);
+      try { command('schtasks.exe',['/End','/TN',task]); }
+      catch (error) { if (prior) throw error; }
+      if (prior) {
+        const deadline = Date.now() + 8000;
+        while ((await health(port))?.pid === prior.pid) {
+          if (Date.now() >= deadline) throw new Error('旧网关尚未退出');
+          await delay(100);
+        }
+      }
+      command('schtasks.exe',['/Run','/TN',task]);
+      return 'Windows 登录任务已重启';
+    }
     try { command('schtasks.exe',['/End','/TN',task]); } catch { /* A registered task may be stopped already. */ }
     command('schtasks.exe',['/Delete','/TN',task,'/F']);
     if (existsSync(launcher)) unlinkSync(launcher);
@@ -134,21 +155,30 @@ export async function daemon(action: string, entry: string, home: string, port: 
       rmSync(file,{force:true});
       return 'launchd 服务已卸载';
     }
+    if (action === 'restart' && !existsSync(file)) throw new Error('未找到已注册的 PepsiDot 守护任务');
     try { command('launchctl',['bootout',service]); } catch { /* First installation. */ }
+    const logPath = join(home,'logs','daemon.log');
+    mkdirSync(dirname(logPath), { recursive: true, mode: 0o700 });
     write(file,`<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>Label</key><string>${label}</string>
 <key>ProgramArguments</key><array>${args.map(arg=>'<string>'+xml(arg)+'</string>').join('')}</array>
+<key>StandardOutPath</key><string>${xml(logPath)}</string>
+<key>StandardErrorPath</key><string>${xml(logPath)}</string>
 <key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
 </dict></plist>\n`);
     command('launchctl',['bootstrap',domain,file]);
-    return 'launchd 服务已注册';
+    return action === 'restart' ? 'launchd 服务已重启' : 'launchd 服务已注册';
   }
   if (process.platform === 'linux') {
     const unit = 'pepsidot.service';
     const file = join(process.env.XDG_CONFIG_HOME ?? join(homedir(),'.config'),'systemd','user',unit);
     if (action === 'status') return command('systemctl',['--user','show',unit,'--property=LoadState,ActiveState,MainPID']);
+    if (action === 'restart') {
+      command('systemctl',['--user','restart',unit]);
+      return 'systemd 用户服务已重启';
+    }
     if (action === 'install') {
       write(file,`[Unit]
 Description=PepsiDot Gateway
@@ -171,4 +201,12 @@ WantedBy=default.target
     return 'systemd 用户服务已卸载';
   }
   throw new Error('此平台没有配置守护进程入口');
+}
+
+export async function daemonRegistration(entry: string, home: string, port: number) {
+  try {
+    const detail = await daemon('status', entry, home, port);
+    if (detail && !/^LoadState=not-found$/m.test(detail)) return { registered: true, detail };
+  } catch { /* The platform service may be unavailable or unregistered. */ }
+  return { registered: false };
 }
