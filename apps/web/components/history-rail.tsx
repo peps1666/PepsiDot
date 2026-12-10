@@ -4,7 +4,8 @@ import { Icon } from '../icons.js';
 import { Modal } from './modal.js';
 
 export type OutlineEntry = { turn: string; at: string; text: string };
-type Api = (path: string, method?: string, body?: object) => Promise<any>;
+import { useLifetime } from '../hooks/use-lifetime.js';
+import { errorMessage, type Api } from '../lib/api.js';
 
 function group(session: SessionSummary) {
   if (session.pinned) return 0;
@@ -31,7 +32,9 @@ export function HistoryRail({ api, open, active, revision, onSelect, onNew, onCl
   onClose: () => void; onJump: (id: string) => Promise<void>; onChange: () => void; onPurge: (id: string) => Promise<void>;
 }) {
   const [items,setItems] = useState<SessionSummary[]>([]);
-  const [outline,setOutline] = useState<OutlineEntry[]>([]);
+  const [outlineResult,setOutline] = useState<{ session: string; entries: OutlineEntry[] }>();
+  const outline = outlineResult?.session === active ? outlineResult.entries : [];
+  const lifetime = useLifetime();
   const [tab,setTab] = useState<'history' | 'outline'>('history');
   const [query,setQuery] = useState('');
   const [kind,setKind] = useState('user');
@@ -44,36 +47,52 @@ export function HistoryRail({ api, open, active, revision, onSelect, onNew, onCl
   const search = useRef<HTMLInputElement>(null);
   useEffect(() => {
     if (!open) return;
-    let current = true;
-    const timer = setTimeout(() => void api('/api/sessions?' + new URLSearchParams({
+    const controller = new AbortController();
+    const timer = setTimeout(() => void api<SessionSummary[]>('/api/sessions?' + new URLSearchParams({
       kind, q: query, archived: archived ? '1' : '0',
-    })).then(result => { if (current) setItems(result); }).catch(error => { if (current) setError(error.message); }), 150);
-    return () => { current = false; clearTimeout(timer); };
+    }), 'GET', undefined, controller.signal).then(result => {
+      if (controller.signal.aborted) return;
+      setItems(result);
+      setError('');
+    }).catch(error => { if (!controller.signal.aborted) setError(errorMessage(error)); }), 150);
+    return () => { controller.abort(); clearTimeout(timer); };
   },[api,open,query,kind,archived,revision]);
   useEffect(() => {
     if (!open || tab !== 'outline') return;
-    let current = true;
-    setOutline([]);
-    void api('/api/sessions/' + active + '/outline')
-      .then(result => { if (current) setOutline(result); }).catch(error => { if (current) setError(error.message); });
-    return () => { current = false; };
+    const controller = new AbortController();
+    void api<OutlineEntry[]>('/api/sessions/' + active + '/outline', 'GET', undefined, controller.signal)
+      .then(entries => {
+        if (controller.signal.aborted) return;
+        setOutline({ session: active, entries });
+        setError('');
+      }).catch(error => { if (!controller.signal.aborted) setError(errorMessage(error)); });
+    return () => controller.abort();
   },[api,open,active,tab,revision]);
   const change = async (id: string, method: string, body?: object) => {
+    const { signal } = lifetime.current;
     setError('');
-    try { await api('/api/sessions/' + id, method, body); onChange(); setRename(undefined); }
-    catch (error) { setError(String(error)); }
+    try {
+      await api('/api/sessions/' + id, method, body, signal);
+      if (signal.aborted) return;
+      onChange();
+      setRename(undefined);
+    } catch (error) {
+      if (!signal.aborted) setError(errorMessage(error));
+    }
   };
   const confirmPurge = async () => {
     if (!purgeTarget || purging) return;
+    const { signal } = lifetime.current;
     setPurging(true);
     setPurgeError('');
     try {
       await onPurge(purgeTarget.id);
+      if (signal.aborted) return;
       setItems(items => items.filter(item => item.id !== purgeTarget.id));
       setPurgeTarget(undefined);
       onChange();
-    } catch (error) { setPurgeError(error instanceof Error ? error.message : String(error)); }
-    finally { setPurging(false); }
+    } catch (error) { if (!signal.aborted) setPurgeError(errorMessage(error)); }
+    finally { if (!signal.aborted) setPurging(false); }
   };
   const closePurge = () => {
     if (purging) return;
@@ -116,12 +135,16 @@ export function HistoryRail({ api, open, active, revision, onSelect, onNew, onCl
             return entries.length > 0 && <section key={name}><h3>{name}</h3>{entries.map(item => <article className="rail-item" key={item.id} data-active={active === item.id}>
               <button className="rail-link" type="button" onClick={() => onSelect(item.id)} aria-current={active === item.id ? 'page' : undefined}>
                 <strong>{item.title}</strong>
-                {item.last_message_preview && <span>{previewText(item.last_message_preview)}</span>}
+                {item.id !== active && item.last_message_preview && <span>{previewText(item.last_message_preview)}</span>}
                 <small>{new Date(item.updated_at).toLocaleString('zh-CN',{ month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit' })} · {item.turn_count} 轮
                   {item.privacy_mode === 'STRICT_LOCAL' ? ' · 私密' : ''}{item.kind === 'system' ? ' · 后台' : ''}</small>
               </button>
-              {rename?.id === item.id ? <form className="rail-controls rail-rename" onSubmit={e => { e.preventDefault(); void change(item.id,'PATCH',{ title: rename.title }); }}>
-                <input aria-label="新会话标题" required maxLength={100} autoFocus value={rename.title} onChange={e => setRename({ id:item.id,title:e.target.value })} />
+              {rename?.id === item.id ? <form className="rail-controls rail-rename" onSubmit={e => { e.preventDefault(); const title = rename.title.trim();
+                if (!title) { setError('会话标题不能为空'); return; }
+                void change(item.id,'PATCH',{ title }); }}>
+                <input aria-label="新会话标题" required maxLength={100} autoFocus onKeyDown={event => {
+                  if (event.key === 'Escape') { event.preventDefault(); setRename(undefined); setError(''); }
+                }} value={rename.title} onChange={e => setRename({ id:item.id,title:e.target.value })} />
                 <button>保存</button><button type="button" onClick={() => setRename(undefined)}>取消</button>
               </form> : <div className="rail-actions">
                 <button type="button" onClick={() => setRename({ id:item.id,title:item.title })}>重命名</button>
@@ -134,7 +157,11 @@ export function HistoryRail({ api, open, active, revision, onSelect, onNew, onCl
         </div>
       </> : <div className="rail-scroll outline-list">
         {!outline.length && <p className="panel-empty">暂无对话轮次</p>}
-        {outline.map((entry, index) => <button className="outline-link" key={entry.turn} type="button" onClick={() => void onJump(entry.turn).catch(error => setError(error.message))}>
+        {outline.map((entry, index) => <button className="outline-link" key={entry.turn} type="button" onClick={() => {
+          const { signal } = lifetime.current;
+          void onJump(entry.turn).then(() => { if (!signal.aborted) setError(''); })
+            .catch(error => { if (!signal.aborted) setError(errorMessage(error)); });
+        }}>
           <span className="outline-index" aria-hidden="true">{index + 1}</span>
           <span className="outline-text">{previewText(entry.text)}</span>
           <small>{new Date(entry.at).toLocaleString('zh-CN')}</small>

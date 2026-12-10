@@ -1,194 +1,57 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { Conflict, Event, MailNotification, Mutation, Privacy, SessionSummary, Ticket } from '../../packages/shared/protocol.js';
-import { approvalStatuses, approvalStatusTone, ChatView, scrollToTurn } from './components/chat-view.js';
+import { ChatView, scrollToTurn } from './components/chat-view.js';
 import { HistoryRail } from './components/history-rail.js';
 import { Modal } from './components/modal.js';
-import { ProfileView, type ProfileName } from './components/profile-view.js';
-import { BrandMark, Icon, type IconName } from './icons.js';
+import { NewSessionDialog } from './components/new-session-dialog.js';
+import { ProfileView } from './components/profile-view.js';
+import { Sidebar, type Theme, type View } from './components/sidebar.js';
+import { Icon, type IconName } from './icons.js';
 import { AppsPanel, MailDetails, type MailDigest } from './apps-panel.js';
 import { MemoryPanel } from './memory-panel.js';
 import { SchedulePanel, TracePanel } from './operations.js';
+import { Approval } from './components/approval.js';
+import { ErrorBoundary } from './components/error-boundary.js';
+import { mergeSnapshot, useGatewayWs, type HistoryPage } from './hooks/use-gateway-ws.js';
+import { api, errorMessage } from './lib/api.js';
+import { storage } from './lib/storage.js';
 import './styles.css';
 
-type Snapshot = {
-  type: 'snapshot';
-  events: Event[];
-  mutations: Mutation[];
-  tickets: Ticket[];
-  workspace: string;
-  privacy: Privacy;
-  nextBeforeSeq: number | null;
-  session?: SessionSummary;
-  mail?: MailDigest;
-};
-
-type View =
-  | { kind: 'chat' }
-  | { kind: 'memory' }
-  | { kind: 'apps' }
-  | { kind: 'schedule' }
-  | { kind: 'trace' }
-  | { kind: 'profile'; name: ProfileName };
-
-type Theme = 'light' | 'dark';
-
-async function api(path: string, method = 'GET', body?: object) {
-  const response = await fetch(path, {
-    method,
-    headers: { 'x-pepsidot': '1', 'content-type': 'application/json' },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
-  const result = await response.json();
-  if (!response.ok && !result.conflict) throw new Error(result.error ?? '请求失败');
-  return result;
-}
-
 function getInitialTheme(): Theme {
-  try {
-    const saved = localStorage.getItem('pepsidot-theme');
-    if (saved === 'dark' || saved === 'light') return saved;
-  } catch {
-    // ignore storage errors
-  }
-  return 'light';
-}
-
-function SkillReview({ input }: { input: { name?: string; warning?: string; diff?: string } }) {
-  return (
-    <>
-      <p>{input.name}</p>
-      {input.warning && <p className="error">{input.warning}</p>}
-      <pre className="diff" aria-label="技能 Diff">
-        {input.diff?.split('\n').map((line, index) => (
-          <span
-            key={index}
-            className={line.startsWith('+') ? 'diff-add' : line.startsWith('-') ? 'diff-remove' : ''}
-          >
-            {line}
-            {'\n'}
-          </span>
-        ))}
-      </pre>
-    </>
-  );
-}
-
-function Approval({
-  ticket,
-  close,
-  commit,
-}: {
-  ticket: Ticket;
-  close: () => void;
-  commit: (selected: Record<string, string>) => Promise<void>;
-}) {
-  const [selected, setSelected] = useState(
-    new Set(ticket.items.filter(item => item.status === 'PENDING').map(item => item.id)),
-  );
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState('');
-
-  const save = async () => {
-    setSaving(true);
-    setError('');
-    try {
-      await commit(
-        Object.fromEntries(
-          ticket.items.filter(item => selected.has(item.id)).map(item => [item.id, item.hash]),
-        ),
-      );
-      close();
-    } catch (err) {
-      setError(String(err));
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  return (
-    <Modal title="审批外部操作" icon="shield" tone="amber" close={close}>
-      <p className="panel-intro">勾选允许执行的项目。提交后，其余项目将被拒绝。</p>
-      <div className="approval-list">
-        {ticket.items.map(item => (
-          <div className="approval-item" key={item.id}>
-            <label className="item-heading">
-              <input
-                type="checkbox"
-                checked={selected.has(item.id)}
-                disabled={item.status !== 'PENDING' || saving}
-                onChange={event => {
-                  const next = new Set(selected);
-                  if (event.target.checked) next.add(item.id);
-                  else next.delete(item.id);
-                  setSelected(next);
-                }}
-              />
-              <strong>{item.name}</strong>
-              <span className={`pill ${approvalStatusTone[item.status]}`}>
-                {approvalStatuses[item.status]}
-              </span>
-            </label>
-            <div className="approval-payload">
-              {item.name === 'skill_save' ? (
-                <SkillReview input={item.input as { name?: string; warning?: string; diff?: string }} />
-              ) : (
-                <pre>{JSON.stringify(item.input, null, 2)}</pre>
-              )}
-            </div>
-          </div>
-        ))}
-      </div>
-      {error && (
-        <p role="alert" className="error">
-          {error}
-        </p>
-      )}
-      <footer className="dialog-actions">
-        <button type="button" onClick={close} disabled={saving}>
-          暂不处理
-        </button>
-        <button
-          type="button"
-          className={selected.size ? 'primary' : 'danger'}
-          disabled={saving}
-          onClick={() => void save()}
-        >
-          {selected.size ? `批准 ${selected.size} 项` : '拒绝全部'}
-        </button>
-      </footer>
-    </Modal>
-  );
+  return storage.get('pepsidot-theme') === 'dark' ? 'dark' : 'light';
 }
 
 function App() {
-  const initial = new URLSearchParams(location.search).get('session') ?? localStorage.getItem('pepsidot-last-session') ?? 'main';
   const [theme, setTheme] = useState<Theme>(getInitialTheme);
   const [menuOpen, setMenuOpen] = useState(false);
   const [view, setView] = useState<View>({ kind: 'chat' });
-  const [sessionKey, setSessionKey] = useState(
-    /^[a-z0-9][a-z0-9_:-]{0,82}$/i.test(initial) ? initial : 'main',
-  );
+  const [sessionKey, setSessionKey] = useState(() => {
+    const initial = new URLSearchParams(location.search).get('session') ?? storage.get('pepsidot-last-session') ?? 'main';
+    return /^[a-z0-9][a-z0-9_:-]{0,82}$/i.test(initial) ? initial : 'main';
+  });
   const activeSession = useRef(sessionKey);
+  const sessionIsPrivate = useRef(sessionKey.startsWith('private-'));
   const draftEdits = useRef(0);
+  const [recentSessions, setRecentSessions] = useState<SessionSummary[]>([]);
   const [sessionInfo, setSessionInfo] = useState<SessionSummary>();
   const [sessionMail, setSessionMail] = useState<MailDigest>();
   const [mailNotice,setMailNotice] = useState<MailNotification>();
   const [mailRevision,setMailRevision] = useState(0);
-  const [desktop,setDesktop] = useState(() => localStorage.getItem('pepsidot-desktop-mail') === 'true');
+  const [desktop,setDesktop] = useState(() => storage.get('pepsidot-desktop-mail') === 'true');
   const [revision, setRevision] = useState(0);
   const [cursor, setCursor] = useState<number | null>(null);
   const [jump, setJump] = useState<string>();
   const [rail, setRail] = useState(() => {
-    const saved = localStorage.getItem('pepsidot-history-open');
+    const saved = storage.get('pepsidot-history-open');
     return saved === null ? matchMedia('(min-width: 1100px)').matches : saved === 'true';
   });
   const railToggle = useRef<HTMLButtonElement>(null);
   const railWrap = useRef<HTMLDivElement>(null);
-  const draftTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const scheduledDraft = useRef<{ key: string; text: string; timer: ReturnType<typeof setTimeout> } | undefined>(undefined);
   const pendingDrafts = useRef(new Map<string, Promise<unknown>>());
-  const [sessionDraft, setSessionDraft] = useState<string>();
-  const [privateDraft, setPrivateDraft] = useState(false);
+  const [newSessionOpen, setNewSessionOpen] = useState(false);
+  const [announcement, setAnnouncement] = useState('');
 
   const session = '/api/sessions/' + sessionKey;
   const privateLane = sessionKey.startsWith('private-') || sessionInfo?.privacy_mode === 'STRICT_LOCAL';
@@ -198,53 +61,68 @@ function App() {
   const [tickets, setTickets] = useState<Record<string, Ticket>>({});
   const [workspace, setWorkspace] = useState('');
   const [privacy, setPrivacy] = useState<Privacy>('PUBLIC');
-  const [connected, setConnected] = useState(false);
   const [pending, setPending] = useState(false);
   const [strict, setStrict] = useState(false);
-  const [draft, setDraft] = useState(() => localStorage.getItem('pepsidot-draft:' + sessionKey) ?? '');
+  const [draft, setDraft] = useState(() => storage.get('pepsidot-draft:' + sessionKey) ?? '');
   const [notice, setNotice] = useState('');
   const [conflict, setConflict] = useState<{ path: string; views: Conflict }>();
   const [ticketId, setTicketId] = useState<string>();
-  const [profiles, setProfiles] = useState<Record<ProfileName, string>>({ 'SOUL.md': '', 'USER.md': '' });
-  const [filter, setFilter] = useState('');
+  const profileDirty = useRef(false);
+  const [leaveProfile, setLeaveProfile] = useState<() => void>();
+  const navigate = (change: () => void) => {
+    if (profileDirty.current) setLeaveProfile(() => change);
+    else change();
+  };
+  const goTo = (next: View) => navigate(() => { setView(next); setMenuOpen(false); });
+  const [filter, setFilter] = useState(() => new URLSearchParams(location.search).get('q') ?? '');
+  const [searchResult, setSearchResult] = useState<{ query: string; page: HistoryPage }>();
+  const [searching, setSearching] = useState(false);
+  const [searchError, setSearchError] = useState('');
+  const hasOlderHistory = cursor !== null;
   const activeRequest = useRef<string | undefined>(undefined);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
-    try {
-      localStorage.setItem('pepsidot-theme', theme);
-    } catch {
-      // ignore storage errors
-    }
+    storage.set('pepsidot-theme', theme);
     const meta = document.querySelector('meta[name="theme-color"]');
     if (meta) meta.setAttribute('content', theme === 'dark' ? '#0b0f17' : '#f8f9fc');
   }, [theme]);
 
+  useEffect(() => {
+    const controller = new AbortController();
+    void api<SessionSummary[]>('/api/sessions?kind=user', 'GET', undefined, controller.signal)
+      .then(sessions => { if (!controller.signal.aborted) setRecentSessions(sessions); })
+      .catch(() => {});
+    return () => controller.abort();
+  }, [revision]);
+
   const refreshSessions = () => {
     setRevision(value => value + 1);
     void api(session + '/metadata').then((state: SessionSummary) => {
-      if (activeSession.current === sessionKey) setSessionInfo(state);
+      if (activeSession.current === sessionKey) {
+        sessionIsPrivate.current = sessionKey.startsWith('private-') || state.privacy_mode === 'STRICT_LOCAL';
+        setSessionInfo(state);
+      }
     }).catch(() => {});
   };
   const toggleRail = (open: boolean) => {
     if (!open && railWrap.current?.contains(document.activeElement)) railToggle.current?.focus();
     setRail(open);
-    localStorage.setItem('pepsidot-history-open', String(open));
+    storage.set('pepsidot-history-open', String(open));
   };
   const closeRailOnNarrowScreen = () => {
     if (!matchMedia('(min-width: 1100px)').matches) toggleRail(false);
   };
   const newSession = () => {
-    setSessionDraft('');
-    setPrivateDraft(false);
+    setNewSessionOpen(true);
     setMenuOpen(false);
   };
   const persistDraft = (key: string, value: string) => {
-    const storage = 'pepsidot-draft:' + key;
+    const draftKey = 'pepsidot-draft:' + key;
     const requests = pendingDrafts.current;
     const request = Promise.resolve(requests.get(key)).catch(() => {}).then(async () => {
       await api('/api/sessions/' + key, 'PATCH', { draft_text: value });
-      if (localStorage.getItem(storage) === value) localStorage.removeItem(storage);
+      if (storage.get(draftKey) === value) storage.remove(draftKey);
     }).catch(() => {});
     requests.set(key,request);
     void request.finally(() => { if (requests.get(key) === request) requests.delete(key); });
@@ -252,87 +130,124 @@ function App() {
   const updateDraft = (text: string) => {
     draftEdits.current++;
     setDraft(text);
-    localStorage.setItem('pepsidot-draft:' + sessionKey, text);
-    clearTimeout(draftTimer.current);
-    draftTimer.current = setTimeout(() => persistDraft(sessionKey,text),500);
+    storage.set('pepsidot-draft:' + sessionKey, text);
+    clearTimeout(scheduledDraft.current?.timer);
+    const timer = setTimeout(() => {
+      scheduledDraft.current = undefined;
+      persistDraft(sessionKey, text);
+    }, 500);
+    scheduledDraft.current = { key: sessionKey, text, timer };
   };
 
   useEffect(() => {
-    localStorage.setItem('pepsidot-last-session', sessionKey);
-    let hydrated = false;
-    let stopped = false;
-    let socket: WebSocket;
-    let reconnect: ReturnType<typeof setTimeout>;
-    const connect = () => {
-      socket = new WebSocket(`ws://${location.host}/ws?session=${sessionKey}`);
-      socket.onmessage = ({ data }) => {
-        if (stopped) return;
-        const item = JSON.parse(data) as Event | Snapshot | MailNotification;
-        if (item.type === 'notification') {
-          setMailNotice(item);
-          setMailRevision(value => value+1);
-          if ('Notification' in window && Notification.permission === 'granted' && localStorage.getItem('pepsidot-desktop-mail') === 'true') {
-            new Notification('PepsiDot 有新邮件摘要', { tag:item.digestId });
-          }
-          return;
-        }
-        if (item.type === 'snapshot') {
-          const saved = localStorage.getItem('pepsidot-draft:' + sessionKey);
-          if (!hydrated) {
-            hydrated = true;
-            setDraft(saved ?? item.session?.draft_text ?? '');
-          }
-          if (saved !== null) persistDraft(sessionKey,saved);
-          setSessionInfo(item.session);
-          setSessionMail(item.mail);
-          setRevision(value => value + 1);
-          setCursor(item.nextBeforeSeq);
-          setJump(undefined);
-          setWorkspace(item.workspace);
-          setEvents(item.events);
-          setMutations(Object.fromEntries(item.mutations.map(change => [change.id, change])));
-          setTickets(Object.fromEntries(item.tickets.map(ticket => [ticket.id, ticket])));
-          setPrivacy(item.privacy);
-          setConnected(true);
-          setPending(false);
-          return;
-        }
-        setEvents(previous => [...previous, item]);
-        if (item.type === 'start' && item.requestId === activeRequest.current) setPending(false);
-        if (item.type === 'privacy') setPrivacy(item.privacy);
-        if (item.type === 'done') {
-          setPrivacy('PUBLIC');
-          refreshSessions();
-        }
-        if (item.type === 'mutation') setMutations(old => ({ ...old, [item.mutation.id]: item.mutation }));
-        if (item.type === 'approval') {
-          setTickets(old => ({ ...old, [item.ticket.id]: item.ticket }));
-          if (item.ticket.items.some(entry => entry.status === 'PENDING')) setTicketId(item.ticket.id);
-        }
-      };
-      socket.onclose = () => {
-        if (!stopped) setConnected(false);
-        if (!stopped) reconnect = setTimeout(connect, 1200);
-      };
-    };
-    connect();
-    return () => {
-      stopped = true;
-      clearTimeout(reconnect);
-      socket.close();
-    };
+    storage.set('pepsidot-last-session', sessionKey);
   }, [sessionKey]);
 
-  const report = (error: unknown) => setNotice(error instanceof Error ? error.message : String(error));
+  const connected = useGatewayWs(sessionKey, (item, firstSnapshot) => {
+    if (activeSession.current !== sessionKey) return;
+    if (item.type === 'notification') {
+      setMailNotice(item);
+      setMailRevision(value => value + 1);
+      if ('Notification' in window && Notification.permission === 'granted' && storage.get('pepsidot-desktop-mail') === 'true') {
+        new Notification('PepsiDot 有新邮件摘要', { tag: item.digestId });
+      }
+      return;
+    }
+    if (item.type === 'snapshot') {
+      if (firstSnapshot) {
+        const local = scheduledDraft.current;
+        const saved = (local?.key === sessionKey ? local.text : undefined) ?? storage.get('pepsidot-draft:' + sessionKey);
+        setDraft(saved ?? item.session?.draft_text ?? '');
+        if (saved !== null) persistDraft(sessionKey, saved);
+        setCursor(item.nextBeforeSeq);
+      }
+      setSessionInfo(item.session);
+      setSessionMail(item.mail);
+      setRevision(value => value + 1);
+      setWorkspace(item.workspace);
+      setEvents(previous => firstSnapshot ? item.events : mergeSnapshot(previous, item.events));
+      setMutations(previous => ({ ...previous, ...Object.fromEntries(item.mutations.map(change => [change.id, change])) }));
+      setTickets(previous => ({ ...previous, ...Object.fromEntries(item.tickets.map(ticket => [ticket.id, ticket])) }));
+      sessionIsPrivate.current = item.session?.privacy_mode === 'STRICT_LOCAL' || sessionKey.startsWith('private-');
+      setPrivacy(sessionIsPrivate.current ? 'STRICT_LOCAL' : item.privacy);
+      if (activeRequest.current && item.events.some(event => event.type === 'start' && event.requestId === activeRequest.current)) setPending(false);
+      return;
+    }
+    setEvents(previous => [...previous, item]);
+    if (item.type === 'start' && item.requestId === activeRequest.current) setPending(false);
+    if (item.type === 'privacy') setPrivacy(sessionIsPrivate.current ? 'STRICT_LOCAL' : item.privacy);
+    if (item.type === 'error') setAnnouncement(item.text);
+    if (item.type === 'done') {
+      setPrivacy(sessionIsPrivate.current ? 'STRICT_LOCAL' : 'PUBLIC');
+      setAnnouncement(({ finished: '回复已完成', cancelled: '回复已停止', failed: '回复失败', interrupted: '回复已中断' })[item.status]);
+      refreshSessions();
+    }
+    if (item.type === 'mutation') setMutations(old => ({ ...old, [item.mutation.id]: item.mutation }));
+    if (item.type === 'approval') {
+      setTickets(old => ({ ...old, [item.ticket.id]: item.ticket }));
+      if (item.ticket.items.some(entry => entry.status === 'PENDING')) setTicketId(item.ticket.id);
+    }
+  });
 
-  const hasRunningTurn = (() => {
+  useEffect(() => {
+    const query = filter.trim();
+    const url = new URL(location.href);
+    url.searchParams.set('session', sessionKey);
+    if (query) url.searchParams.set('q', query);
+    else url.searchParams.delete('q');
+    history.replaceState(null, '', url);
+    if (!query) {
+      setSearchResult(undefined);
+      setSearchError('');
+      setSearching(false);
+      return;
+    }
+    const controller = new AbortController();
+    setSearching(true);
+    setSearchError('');
+    const timer = setTimeout(() => {
+      const { signal } = controller;
+      void api<HistoryPage>(session + '?' + new URLSearchParams({ q: query }), 'GET', undefined, signal)
+        .then(page => {
+          if (!hasOlderHistory || signal.aborted) return page;
+          // Older gateways filter individual records. A full turn is needed for matching
+          // case-insensitively and across streamed text chunks, and for rendering context.
+          const complete = new Set(page.events.filter(event => event.type === 'done').map(event => event.turn));
+          if (page.events.length && page.events.every(event => complete.has(event.turn))) return page;
+          return api<HistoryPage>(session, 'GET', undefined, signal);
+        })
+        .then(page => { if (!controller.signal.aborted) setSearchResult({ query, page }); })
+        .catch(error => { if (!controller.signal.aborted) setSearchError(errorMessage(error)); })
+        .finally(() => { if (!controller.signal.aborted) setSearching(false); });
+    }, 250);
+    return () => { clearTimeout(timer); controller.abort(); };
+  }, [session, sessionKey, filter, revision, hasOlderHistory]);
+
+  useEffect(() => {
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented || document.querySelector('dialog[open]')) return;
+      if (menuOpen) {
+        setMenuOpen(false);
+        document.querySelector<HTMLButtonElement>('.mobile-menu-btn')?.focus();
+      } else if (rail && view.kind === 'chat' && !matchMedia('(min-width: 1100px)').matches) {
+        toggleRail(false);
+        railToggle.current?.focus();
+      }
+    };
+    window.addEventListener('keydown', escape);
+    return () => window.removeEventListener('keydown', escape);
+  }, [menuOpen, rail, view.kind]);
+
+  const report = useCallback((error: unknown) => setNotice(errorMessage(error)), []);
+
+  const hasRunningTurn = useMemo(() => {
     const running = new Set<string>();
     for (const event of events) {
       if (event.type === 'start') running.add(event.turn);
       if (event.type === 'done') running.delete(event.turn);
     }
     return running.size > 0;
-  })();
+  }, [events]);
 
   const busy = pending || hasRunningTurn;
   const openTicket = ticketId ? tickets[ticketId] : undefined;
@@ -353,6 +268,7 @@ function App() {
     const edit = draftEdits.current;
     if (!text || !connected) return;
     setNotice('');
+    setAnnouncement('');
     const requestId = crypto.randomUUID();
     if (!busy) {
       activeRequest.current = requestId;
@@ -361,17 +277,19 @@ function App() {
     try {
       if (/^(?:停|停止|取消|\/stop)$/i.test(text)) {
         await api(session + '/cancel', 'POST');
-        setPending(false);
+        if (activeSession.current === sessionKey) setPending(false);
       } else {
         await api(`${session}/${action}`, 'POST', { text, strict, requestId });
       }
       if (draftEdits.current === edit) {
         if (activeSession.current === sessionKey) updateDraft('');
-        else { localStorage.setItem('pepsidot-draft:' + sessionKey,''); persistDraft(sessionKey,''); }
+        else { storage.set('pepsidot-draft:' + sessionKey,''); persistDraft(sessionKey,''); }
       }
     } catch (error) {
-      setPending(false);
-      report(error);
+      if (activeSession.current === sessionKey) {
+        setPending(false);
+        report(error);
+      }
     }
   };
 
@@ -379,42 +297,53 @@ function App() {
     setView({ kind: 'chat' });
     setMenuOpen(false);
     if (key === sessionKey) return;
-    setConnected(false);
+    setPending(false);
+    activeRequest.current = undefined;
+    setAnnouncement('');
+    setNotice('');
+    setSearchResult(undefined);
     setEvents([]);
     setTickets({});
     setMutations({});
     setTicketId(undefined);
-    setPrivacy('PUBLIC');
+    sessionIsPrivate.current = key.startsWith('private-');
+    setPrivacy(sessionIsPrivate.current ? 'STRICT_LOCAL' : 'PUBLIC');
     setStrict(false);
-    const saved = localStorage.getItem('pepsidot-draft:' + sessionKey);
+    const local = scheduledDraft.current;
+    const saved = (local?.key === sessionKey ? local.text : undefined) ?? storage.get('pepsidot-draft:' + sessionKey);
+    clearTimeout(local?.timer);
+    scheduledDraft.current = undefined;
     if (saved !== null) {
-      clearTimeout(draftTimer.current);
-      persistDraft(sessionKey,saved);
+      persistDraft(sessionKey, saved);
     }
-    setDraft(localStorage.getItem('pepsidot-draft:' + key) ?? '');
+    setDraft(storage.get('pepsidot-draft:' + key) ?? '');
     setSessionInfo(undefined);
     setSessionMail(undefined);
     setCursor(null);
     setJump(undefined);
     setFilter('');
     activeSession.current = key;
-    localStorage.setItem('pepsidot-last-session',key);
+    storage.set('pepsidot-last-session',key);
     setSessionKey(key);
-    history.replaceState(null, '', '?session=' + key);
+    history.replaceState(null, '', '?' + new URLSearchParams({ session: key }));
   };
 
   const purgeSession = async (key: string) => {
-    const storage = 'pepsidot-draft:' + key;
-    if (activeSession.current === key) clearTimeout(draftTimer.current);
+    const draftKey = 'pepsidot-draft:' + key;
+    const local = scheduledDraft.current?.key === key ? scheduledDraft.current : undefined;
+    if (local) {
+      clearTimeout(local.timer);
+      scheduledDraft.current = undefined;
+    }
     await pendingDrafts.current.get(key);
     try {
       await api('/api/sessions/' + key + '?purge=1','DELETE');
     } catch (error) {
-      const saved = localStorage.getItem(storage);
+      const saved = local?.text ?? storage.get(draftKey);
       if (saved !== null) persistDraft(key,saved);
       throw error;
     }
-    localStorage.removeItem(storage);
+    storage.remove(draftKey);
     if (activeSession.current !== key) return;
     if (key !== 'main') switchSession('main');
     else {
@@ -429,52 +358,43 @@ function App() {
       setSessionMail(undefined);
     }
   };
-  const followMail = async (id: string) => {
-    const result = await api('/api/mail/digests/' + id + '/chat','POST');
+  const followMail = async (id: string, signal?: AbortSignal) => {
+    const result = await api('/api/mail/digests/' + id + '/chat', 'POST', undefined, signal);
+    if (signal?.aborted) return;
     setMailNotice(undefined);
-    switchSession(result.session);
+    navigate(() => switchSession(result.session));
   };
   const toggleDesktop = async () => {
     if (!('Notification' in window)) { report('当前浏览器不支持桌面通知'); return; }
     const enable = !desktop && await Notification.requestPermission() === 'granted';
     setDesktop(enable);
-    localStorage.setItem('pepsidot-desktop-mail',String(enable));
+    storage.set('pepsidot-desktop-mail',String(enable));
     if (!enable && !desktop) report('浏览器未授权桌面通知');
   };
 
-  const resolveItem = (item: string, status: 'DONE' | 'FAILED') => {
+  const resolveItem = useCallback((item: string, status: 'DONE' | 'FAILED') => {
     void api('/api/approvals/items/' + item + '/resolve', 'POST', { status }).catch(report);
-  };
+  }, [report]);
 
-  const undo = async (mutation: Mutation) => {
+  const undo = useCallback(async (mutation: Mutation) => {
+    const key = activeSession.current;
     setNotice('');
     try {
       const result = await api(`/api/mutations/${mutation.id}/undo`, 'POST');
+      if (activeSession.current !== key) return;
       if (result.conflict) setConflict({ path: mutation.path, views: result.conflict });
       else setMutations(old => ({ ...old, [mutation.id]: result.mutation }));
     } catch (error) {
-      report(error);
+      if (activeSession.current === key) report(error);
     }
-  };
-
-  const openProfile = async (name: ProfileName) => {
-    setMenuOpen(false);
-    setView({ kind: 'profile', name });
-    try {
-      const result = await api('/api/profiles');
-      setProfiles({ 'SOUL.md': result['SOUL.md'] ?? '', 'USER.md': result['USER.md'] ?? '' });
-    } catch (error) {
-      report(error);
-    }
-  };
-
-  const saveProfile = async (name: ProfileName, text: string) => {
-    await api('/api/profiles/' + name, 'PUT', { text });
-    setProfiles(prev => ({ ...prev, [name]: text }));
-  };
+  }, [report]);
+  const retry = useCallback((turn: string) => {
+    setNotice('');
+    void api(session + '/retry', 'POST', { turn }).catch(report);
+  }, [session, report]);
 
   const loadEarlier = async (before: number) => {
-    const page: Snapshot = await api(session + '/history?beforeSeq=' + before);
+    const page: HistoryPage = await api(session + '/history?beforeSeq=' + before);
     if (activeSession.current === sessionKey) {
       setEvents(previous => {
         const visible = new Set(previous.map(event => event.turn));
@@ -518,161 +438,22 @@ function App() {
 
   return (
     <div className="shell" data-restricted={restricted} data-menu-open={menuOpen}>
-      <div className="sidebar-backdrop" onClick={() => setMenuOpen(false)} aria-hidden="true" />
-      <aside className="sidebar">
-        <div className="sidebar-header">
-          <div className="brand">
-            <span className="logo">
-              <BrandMark />
-            </span>
-            <span className="brand-text">
-              <span className="brand-name">PepsiDot</span>
-              <span className="brand-sub">本地工作台</span>
-            </span>
-          </div>
-          <div className="sidebar-controls">
-            <button
-              type="button"
-              className="icon-button"
-              aria-label={theme === 'dark' ? '切换浅色主题' : '切换深色主题'}
-              title={theme === 'dark' ? '切换浅色主题' : '切换深色主题'}
-              onClick={() => setTheme(current => (current === 'dark' ? 'light' : 'dark'))}
-            >
-              <Icon name={theme === 'dark' ? 'sun' : 'moon'} />
-            </button>
-          </div>
-        </div>
-
-        <div className="sidebar-body">
-          <section className="nav-section" aria-label="会话列表">
-            <div className="nav-section-header">
-              <span className="nav-label">会话</span>
-            </div>
-            <div className="session-list">
-              {Array.of('main').map(key => {
-                const isPrivate = key.startsWith('private-');
-                const isActive = view.kind === 'chat' && sessionKey === key;
-                return (
-                  <button
-                    key={key}
-                    type="button"
-                    className={`nav-item${isPrivate ? ' session-private' : ''}${isActive ? ' nav-active' : ''}`}
-                    onClick={() => switchSession(key)}
-                    title={key}
-                  >
-                    <Icon name={isPrivate ? 'lock' : 'chat'} />
-                    <span className="nav-item-label">{key === 'main' ? '主会话' : key}</span>
-                  </button>
-                );
-              })}
-            </div>
-            <button
-              type="button"
-              className="new-session-btn"
-              onClick={newSession}
-            >
-              <Icon name="plus" />
-              新建会话
-            </button>
-          </section>
-
-          <nav className="nav-section" aria-label="工作台工具">
-            <div className="nav-section-header">
-              <span className="nav-label">工作台</span>
-            </div>
-            <button type="button" className={`nav-item${view.kind === 'apps' ? ' nav-active' : ''}`}
-              onClick={() => { setView({kind:'apps'}); setMenuOpen(false); }}>
-              <Icon name="folder" /><span className="nav-item-label">已连接应用</span>
-            </button>
-            <button
-              type="button"
-              className={`nav-item${view.kind === 'memory' ? ' nav-active' : ''}`}
-              onClick={() => {
-                setView({ kind: 'memory' });
-                setMenuOpen(false);
-              }}
-            >
-              <Icon name="memory" />
-              <span className="nav-item-label">记忆宫殿</span>
-            </button>
-            <button
-              type="button"
-              className={`nav-item${view.kind === 'schedule' ? ' nav-active' : ''}`}
-              onClick={() => {
-                setView({ kind: 'schedule' });
-                setMenuOpen(false);
-              }}
-            >
-              <Icon name="clock" />
-              <span className="nav-item-label">定时任务</span>
-            </button>
-            <button
-              type="button"
-              className={`nav-item${view.kind === 'trace' ? ' nav-active' : ''}`}
-              onClick={() => {
-                setView({ kind: 'trace' });
-                setMenuOpen(false);
-              }}
-            >
-              <Icon name="trace" />
-              <span className="nav-item-label">Trace 与费用</span>
-            </button>
-          </nav>
-
-          <nav className="nav-section" aria-label="智能体画像">
-            <div className="nav-section-header">
-              <span className="nav-label">画像</span>
-            </div>
-            {(['SOUL.md', 'USER.md'] as const).map(name => (
-              <button
-                key={name}
-                type="button"
-                className={`nav-item${view.kind === 'profile' && view.name === name ? ' nav-active' : ''}`}
-                onClick={() => void openProfile(name)}
-              >
-                <Icon name={name === 'SOUL.md' ? 'file' : 'person'} />
-                <span className="nav-item-label">{name}</span>
-              </button>
-            ))}
-          </nav>
-
-          <div className="side-bottom">
-            <div className="search-field">
-              <Icon name="search" />
-              <input
-                id="history"
-                aria-label="查找会话记录"
-                value={filter}
-                onChange={event => {
-                  setFilter(event.target.value);
-                  if (view.kind !== 'chat') setView({ kind: 'chat' });
-                }}
-                placeholder="筛选当前会话…"
-              />
-              {filter && (
-                <button
-                  type="button"
-                  className="icon-button"
-                  aria-label="清除搜索"
-                  onClick={() => setFilter('')}
-                >
-                  <Icon name="close" />
-                </button>
-              )}
-            </div>
-            <div className="side-footer-links">
-              <a className="btn-link transcript-link" href={session + '/transcript'} download>
-                <Icon name="download" />
-                导出会话记录
-              </a>
-            </div>
-            <div className="workspace-path" title={workspace || '等待连接'}>
-              <Icon name="folder" />
-              <code>{workspace || '等待连接'}</code>
-            </div>
-          </div>
-        </div>
-      </aside>
+      <Sidebar
+        theme={theme}
+        view={view}
+        sessionKey={sessionKey}
+        sessionInfo={sessionInfo}
+        recentSessions={recentSessions}
+        filter={filter}
+        workspace={workspace}
+        session={session}
+        onTheme={() => setTheme(current => current === 'dark' ? 'light' : 'dark')}
+        onCloseMenu={() => setMenuOpen(false)}
+        onSession={key => navigate(() => switchSession(key))}
+        onNew={newSession}
+        onView={goTo}
+        onFilter={value => navigate(() => { setFilter(value); setView({ kind: 'chat' }); })}
+      />
 
       <main className={view.kind === 'chat' ? 'workspace chat-with-history' : 'workspace'}>
         <header className="topbar">
@@ -681,6 +462,8 @@ function App() {
               type="button"
               className="icon-button mobile-menu-btn"
               aria-label="打开导航栏"
+              aria-controls="workbench-sidebar"
+              aria-expanded={menuOpen}
               onClick={() => setMenuOpen(open => !open)}
             >
               <Icon name="menu" />
@@ -699,7 +482,7 @@ function App() {
               对话记录
             </button>}
             {view.kind !== 'chat' && (
-              <button type="button" className="btn-sm ghost" onClick={() => setView({ kind: 'chat' })}>
+              <button type="button" className="btn-sm ghost" onClick={() => goTo({ kind: 'chat' })}>
                 <Icon name="chat" />
                 返回对话
               </button>
@@ -715,6 +498,11 @@ function App() {
           </div>
         </header>
 
+        <div className="toast-stack">
+        {notice && <div className="workbench-toast" role="alert">
+          <span>{notice}</span>
+          <button type="button" aria-label="关闭错误提示" onClick={() => setNotice('')}><Icon name="close" /></button>
+        </div>}
         {mailNotice && <div className="mail-toast" role="status">
           <strong>{mailNotice.urgency === 'urgent' ? '紧急邮件 · ' : '新邮件 · '}{mailNotice.title}</strong>
           {mailNotice.summary.slice(0,2).map((line,index) => <span key={index}>{line}</span>)}
@@ -723,8 +511,9 @@ function App() {
             <button type="button" onClick={() => setMailNotice(undefined)}>关闭提醒</button>
           </div>
         </div>}
-        <div className="workspace-view" key={view.kind === 'profile' ? view.name : view.kind}>
-          {view.kind === 'chat' && (
+        </div>
+        <div className="visually-hidden" role="status" aria-live="polite">{announcement}</div>
+        <div className="workspace-view" hidden={view.kind !== 'chat'}>
             <div className="chat-main-column">
               {sessionMail && <details className="mail-context" open>
                 <summary><Icon name="mail" /><strong>{sessionMail.title || sessionMail.subject}</strong><span className="disclosure"><Icon name="chevron" /></span></summary>
@@ -733,9 +522,12 @@ function App() {
               <ChatView
                 key={sessionKey}
                 events={events}
+                searchPage={searchResult?.query === filter.trim() ? searchResult.page : undefined}
+                searchStatus={searchError || (searching ? '正在搜索会话…' : '')}
+                visible={view.kind === 'chat'}
                 highlightedTurn={jump}
                 onEarlier={cursor ? () => loadEarlier(cursor).catch(report) : undefined}
-                onRetry={turn => void api(session + '/retry','POST',{ turn }).catch(report)}
+                onRetry={retry}
                 mutations={mutations}
                 tickets={tickets}
                 privacy={privacy}
@@ -747,27 +539,26 @@ function App() {
                 setStrict={setStrict}
                 draft={draft}
                 setDraft={updateDraft}
-                notice={notice}
                 filter={filter}
                 clearFilter={() => setFilter('')}
                 onSend={(event, action) => void send(event, action)}
                 onCancel={() => void api(session + '/cancel', 'POST').catch(report)}
-                onUndo={mutation => void undo(mutation)}
-                onReviewTicket={id => setTicketId(id)}
+                onUndo={undo}
+                onReviewTicket={setTicketId}
                 onResolveItem={resolveItem}
               />
             </div>
-          )}
+        </div>
+        {view.kind !== 'chat' && <div className="workspace-view" key={view.kind === 'profile' ? view.name : view.kind}>
           {view.kind === 'apps' && <AppsPanel api={api} revision={mailRevision} onFollow={followMail}
             desktop={desktop} onDesktop={() => void toggleDesktop()} />}
           {view.kind === 'memory' && <MemoryPanel api={api} />}
           {view.kind === 'schedule' && <SchedulePanel api={api} />}
           {view.kind === 'trace' && <TracePanel api={api} />}
           {view.kind === 'profile' && (
-            <ProfileView name={view.name} initialText={profiles[view.name]} onSave={saveProfile} />
+            <ProfileView name={view.name} onDirty={dirty => { profileDirty.current = dirty; }} />
           )}
-        </div>
-        {view.kind !== 'chat' && notice && <p className="mail-toast" role="alert">{notice}</p>}
+        </div>}
         {view.kind === 'chat' && <>
           <button className="history-backdrop" data-open={rail} inert={!rail} type="button" aria-label="关闭历史抽屉" onClick={() => {
             toggleRail(false);
@@ -782,56 +573,17 @@ function App() {
         </>}
       </main>
 
-      {sessionDraft !== undefined && (
-        <Modal title="新建会话" icon="chat" close={() => setSessionDraft(undefined)}>
-          <form
-            className="session-form"
-            onSubmit={event => {
-              event.preventDefault();
-              void api('/api/sessions','POST',{
-                title: sessionDraft.trim() || undefined, privacy_mode: privateDraft ? 'STRICT_LOCAL' : 'PUBLIC',
-              }).then((created: SessionSummary) => {
-                switchSession(created.id);
-                setRevision(value => value + 1);
-                setSessionDraft(undefined);
-                closeRailOnNarrowScreen();
-              }).catch(report);
-            }}
-          >
-            <label className="field">
-              会话名称
-              <input
-                autoFocus
-                maxLength={100}
-                value={sessionDraft}
-                onChange={event => setSessionDraft(event.target.value)}
-                placeholder="留空时根据首条消息生成"
-              />
-            </label>
-            <div className="session-private-box">
-              <label className="check-field">
-                <input
-                  type="checkbox"
-                  checked={privateDraft}
-                  onChange={event => setPrivateDraft(event.target.checked)}
-                />
-                <Icon name="lock" />
-                <strong>私密会话</strong>
-              </label>
-              <small>全程使用本地模型，屏蔽外部联网工具。</small>
-            </div>
-            <footer className="dialog-actions">
-              <button type="button" onClick={() => setSessionDraft(undefined)}>
-                取消
-              </button>
-              <button className="primary" type="submit">
-                打开会话
-                <Icon name="arrow" />
-              </button>
-            </footer>
-          </form>
-        </Modal>
-      )}
+      {newSessionOpen && <NewSessionDialog
+        onClose={() => setNewSessionOpen(false)}
+        onCreated={created => {
+          setRevision(value => value + 1);
+          setNewSessionOpen(false);
+          navigate(() => {
+            switchSession(created.id);
+            closeRailOnNarrowScreen();
+          });
+        }}
+      />}
 
       {openTicket?.items.some(item => item.status === 'PENDING') && (
         <Approval
@@ -847,6 +599,20 @@ function App() {
             );
           }}
         />
+      )}
+
+      {leaveProfile && (
+        <Modal title="放弃未保存的修改？" icon="alert" tone="amber" close={() => setLeaveProfile(undefined)}>
+          <p>离开画像编辑器会丢失本次未保存的修改。</p>
+          <footer className="dialog-actions">
+            <button type="button" onClick={() => setLeaveProfile(undefined)}>继续编辑</button>
+            <button type="button" className="danger" onClick={() => {
+              profileDirty.current = false;
+              setLeaveProfile(undefined);
+              leaveProfile();
+            }}>放弃修改</button>
+          </footer>
+        </Modal>
       )}
 
       {conflict && (
@@ -879,4 +645,4 @@ function App() {
   );
 }
 
-createRoot(document.getElementById('root')!).render(<App />);
+createRoot(document.getElementById('root')!).render(<ErrorBoundary><App /></ErrorBoundary>);

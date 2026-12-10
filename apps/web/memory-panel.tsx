@@ -1,6 +1,8 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import type { MemoryDraft, MemoryKind, MemoryRecord } from '../../packages/shared/protocol.js';
 import { Icon } from './icons.js';
+import { useLifetime } from './hooks/use-lifetime.js';
+import { errorMessage, type Api } from './lib/api.js';
 
 const empty: MemoryDraft = { content: '', kind: 'fact', importance: 0.5, privacy_level: 'STANDARD' };
 const kinds: Record<MemoryKind, string> = {
@@ -27,7 +29,7 @@ type Run = {
 };
 const privacy = { PUBLIC: '公开', STANDARD: '标准', SENSITIVE: '敏感', STRICT_LOCAL: '仅本地' };
 
-export function MemoryPanel({ api }: { api: (path: string, method?: string, payload?: object) => Promise<any> }) {
+export function MemoryPanel({ api }: { api: Api }) {
   const [runs, setRuns] = useState<Run[]>([]);
   const [entries, setEntries] = useState<MemoryRecord[]>([]);
   const [query, setQuery] = useState('');
@@ -35,59 +37,74 @@ export function MemoryPanel({ api }: { api: (path: string, method?: string, payl
   const [draft, setDraft] = useState<MemoryDraft & { id?: string }>();
   const [error, setError] = useState('');
   const route = '/api/memories';
-  const search = (value: string) => api(route + '?q=' + encodeURIComponent(value));
-
-  useEffect(() => {
-    let alive = true;
-    void search(query)
-      .then((rows: MemoryRecord[]) => {
-        if (alive) setEntries(rows);
-      })
-      .catch((err: Error) => {
-        if (alive) setError(err.message);
-      });
-    return () => {
-      alive = false;
-    };
-  }, [query]);
-
   const runRoute = '/api/consolidation';
+  const lifetime = useLifetime();
+  const [revision, setRevision] = useState(0);
+  const [runError, setRunError] = useState('');
+  const [listError, setListError] = useState('');
+  const [saving, setSaving] = useState(false);
+  const saveLock = useRef(false);
   useEffect(() => {
-    void api(runRoute)
-      .then(setRuns)
-      .catch((err: Error) => setError(err.message));
-  }, []);
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      void api<MemoryRecord[]>(route + '?' + new URLSearchParams({ q: query }), 'GET', undefined, controller.signal)
+        .then(rows => {
+          if (controller.signal.aborted) return;
+          setEntries(rows);
+          setListError('');
+        })
+        .catch(err => { if (!controller.signal.aborted) setListError(errorMessage(err)); });
+    }, query ? 250 : 0);
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [api, query, revision]);
 
-  const restore = async (id: string) => {
+  useEffect(() => {
+    const controller = new AbortController();
+    void api<Run[]>(runRoute, 'GET', undefined, controller.signal)
+      .then(rows => {
+        if (controller.signal.aborted) return;
+        setRuns(rows);
+        setRunError('');
+      })
+      .catch(err => { if (!controller.signal.aborted) setRunError(errorMessage(err)); });
+    return () => controller.abort();
+  }, [api, revision]);
+
+  const change = async (path: string, method: string, body?: object) => {
+    const { signal } = lifetime.current;
     try {
-      await api(runRoute + '/' + id + '/restore', 'POST', {});
-      setRuns(await api(runRoute));
-      setEntries(await search(query));
+      await api(path, method, body, signal);
+      if (signal.aborted) return false;
+      setError('');
+      setRevision(value => value + 1);
+      return true;
     } catch (err) {
-      setError(String(err));
+      if (!signal.aborted) setError(errorMessage(err));
+      return false;
     }
   };
 
+  const restore = (id: string) => change(runRoute + '/' + id + '/restore', 'POST');
+
   const save = async (event: FormEvent) => {
     event.preventDefault();
-    if (!draft) return;
+    if (!draft || saveLock.current) return;
     const { id, ...fields } = draft;
+    saveLock.current = true;
+    setSaving(true);
     try {
-      await api(id ? route + '/' + id : route, id ? 'PUT' : 'POST', fields);
-      setEntries(await search(query));
-      setDraft(undefined);
-    } catch (err) {
-      setError(String(err));
+      if (await change(id ? route + '/' + id : route, id ? 'PUT' : 'POST', fields)) {
+        setDraft(current => current === draft ? undefined : current);
+      }
+    } finally {
+      saveLock.current = false;
+      if (!lifetime.current.signal.aborted) setSaving(false);
     }
   };
 
   const remove = async (id: string) => {
-    try {
-      await api(route + '/' + id, 'DELETE');
-      if (draft?.id === id) setDraft(undefined);
-      setEntries(await search(query));
-    } catch (err) {
-      setError(String(err));
+    if (await change(route + '/' + id, 'DELETE')) {
+      setDraft(current => current?.id === id ? undefined : current);
     }
   };
 
@@ -133,6 +150,7 @@ export function MemoryPanel({ api }: { api: (path: string, method?: string, payl
           <button
             type="button"
             className={`chip${kindFilter === 'all' ? ' chip-active' : ''}`}
+            aria-pressed={kindFilter === 'all'}
             onClick={() => setKindFilter('all')}
           >
             全部 ({activeEntries.length})
@@ -144,6 +162,7 @@ export function MemoryPanel({ api }: { api: (path: string, method?: string, payl
                 key={key}
                 type="button"
                 className={`chip${kindFilter === key ? ' chip-active' : ''}`}
+                aria-pressed={kindFilter === key}
                 onClick={() => setKindFilter(key)}
               >
                 {label}
@@ -153,9 +172,9 @@ export function MemoryPanel({ api }: { api: (path: string, method?: string, payl
           })}
         </div>
 
-        {error && (
+        {(error || listError || runError) && (
           <p className="error" role="alert">
-            {error}
+            {error || listError || runError}
           </p>
         )}
 
@@ -216,7 +235,7 @@ export function MemoryPanel({ api }: { api: (path: string, method?: string, payl
               <button type="button" onClick={() => setDraft(undefined)}>
                 取消
               </button>
-              <button type="submit" className="primary">
+              <button type="submit" className="primary" disabled={saving}>
                 保存记忆
               </button>
             </div>
@@ -229,6 +248,7 @@ export function MemoryPanel({ api }: { api: (path: string, method?: string, payl
             return (
               <li key={entry.id}>
                 <p>{entry.content}</p>
+                  <small className="memory-meta">重要度 {Math.round(entry.importance * 100)}% · 更新于 <time dateTime={new Date(entry.updated_at).toISOString()}>{new Date(entry.updated_at).toLocaleString('zh-CN')}</time></small>
                 <div className="memory-actions">
                   <small className={`pill ${isPrivate ? 'vault' : 'neutral'}`}>
                     {isPrivate && <Icon name="lock" />}

@@ -1,7 +1,13 @@
 {
   "$schema": "https://turbo.build/schema.json",
   "tasks": {
-    "//#build:gateway": { "outputs": ["dist/**"] },
-    "//#build:web": { "outputs": ["apps/web/dist/**"] }
+    "//#build:gateway": {
+      "inputs": ["tsconfig.json", "package.json", "apps/gateway/**", "apps/cli/**", "packages/**"],
+      "outputs": ["dist/**"]
+    },
+    "//#build:web": {
+      "inputs": ["apps/web/**", "!apps/web/dist/**", "packages/shared/**", "tsconfig.json", "package.json"],
+      "outputs": ["apps/web/dist/**"]
+    }
   }
 }

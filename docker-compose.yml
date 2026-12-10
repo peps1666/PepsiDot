@@ -1,6 +1,10 @@
 services:
   pepsidot:
     build: .
+    # The gateway listens on 127.0.0.1:19280. Linux host networking exposes it
+    # on the host loopback. On Docker Desktop for Windows/macOS, enable host
+    # networking in Settings (requires Docker Desktop 4.34 or newer).
+    # A bridge ports mapping alone cannot reach a container loopback listener.
     network_mode: host
     restart: unless-stopped
     volumes:
