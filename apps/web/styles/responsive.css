@@ -1,0 +1,217 @@
+/* ==========================================================================
+   Responsive Design
+   ========================================================================== */
+
+@media (max-width: 960px) {
+  .schedule-grid,
+  .trace-workspace {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 760px) {
+  .shell {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .mobile-menu-btn {
+    display: inline-flex;
+  }
+
+  .sidebar {
+    position: fixed;
+    inset: 0 auto 0 0;
+    z-index: 40;
+    width: min(290px, 84vw);
+    transform: translateX(-100%);
+    visibility: hidden;
+    transition: transform var(--dur-slow) var(--ease-out-expo), visibility 0s var(--dur-slow),
+      background-color var(--dur-base) ease, border-color var(--dur-base) ease, color var(--dur-base) ease;
+    box-shadow: var(--shadow-lg);
+  }
+
+  .shell[data-menu-open="true"] .sidebar {
+    transform: translateX(0);
+    visibility: visible;
+    transition-delay: 0s;
+  }
+
+  .sidebar-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 30;
+    background: var(--backdrop);
+  }
+
+  .examples-grid,
+  .budget-grid,
+  .three-way,
+  .memory-form {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .operations-form fieldset {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .schedule-prompt { grid-column: 1 / -1; }
+
+  .reply,
+  .assistant > .tool-card,
+  .assistant > .approval-card,
+  .assistant > .turn-banner,
+  .assistant > .turn-status {
+    padding-left: 0;
+    margin-left: 0;
+  }
+
+  .composer-hint { display: none; }
+  .topbar-subtitle { display: none; }
+  .topbar .pill { font-size: 0.7rem; padding: 0.2rem 0.46rem; }
+}
+
+@media (width < 1100px) {
+  .history-rail-wrap, .history-rail-wrap[data-open="true"] {
+    position: fixed;
+    grid-area: auto;
+    inset: 0 0 0 auto;
+    z-index: 40;
+    width: min(var(--history-width), 100%);
+    height: 100dvh;
+    opacity: 1;
+    box-shadow: var(--shadow-lg);
+    transition: transform 300ms var(--ease-out-expo), visibility 0s 300ms;
+  }
+  .history-rail-wrap { transform: translateX(100%); }
+  .history-rail-wrap[data-open="true"] { transition-delay: 0s; }
+  .history-rail { width: 100%; }
+  .history-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 35;
+    border: 0;
+    border-radius: 0;
+    background: var(--backdrop);
+  }
+  .history-backdrop:hover:not(:disabled) { background: var(--backdrop); }
+  .history-backdrop:active:not(:disabled) { transform: none; }
+}
+
+@media (max-width: 560px) {
+  .topbar-right .pill:first-of-type { display: none; }
+  .topbar { padding-inline: 0.65rem; gap: 0.35rem; }
+  .topbar-left, .topbar-right { gap: 0.32rem; }
+}
+
+@media (pointer: coarse) { .rail-actions button { min-height: 44px; opacity: 1; } }
+
+/* Motion */
+@keyframes viewEnter {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes panelFade {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes turnIn {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes highlightPulse {
+  0%, 100% { box-shadow: 0 0 0 1px var(--accent-soft-border); }
+  35% { box-shadow: 0 0 0 2px var(--accent-soft-border), 0 0 24px var(--accent-ring); }
+}
+
+@keyframes disclosureReveal {
+  from { opacity: 0; clip-path: inset(0 0 16%); translate: 0 -3px; }
+  to { opacity: 1; clip-path: inset(0); translate: 0 0; }
+}
+
+@keyframes backdropFade { from { opacity: 0; } to { opacity: 1; } }
+
+@keyframes toastIn {
+  from { opacity: 0; transform: translate(14px, -8px) scale(0.98); }
+  to { opacity: 1; transform: translate(0) scale(1); }
+}
+
+.panel-enter { animation: panelFade 200ms var(--ease-standard); }
+.tool-card[open] > .tool-card-body, .panel-disclosure[open] > .disclosure-body,
+.mail-context[open] > .mail-context-body { animation: disclosureReveal var(--dur-base) var(--ease-out-expo); }
+
+@supports (interpolate-size: allow-keywords) and selector(details::details-content) {
+  :where(.tool-card, .panel-disclosure, .mail-context)::details-content {
+    interpolate-size: allow-keywords;
+    block-size: 0;
+    overflow: clip;
+    transition: block-size var(--dur-base) var(--ease-out-expo),
+      content-visibility var(--dur-base) allow-discrete;
+  }
+
+  :where(.tool-card, .panel-disclosure, .mail-context)[open]::details-content { block-size: auto; }
+}
+
+.empty-hero > :not(.examples-grid), .example-card {
+  animation: turnIn 260ms var(--ease-out-expo) backwards;
+}
+
+.empty-hero > :nth-child(2) { animation-delay: 40ms; }
+.empty-hero > :nth-child(3) { animation-delay: 80ms; }
+.empty-hero > :nth-child(4) { animation-delay: 120ms; }
+.example-card:nth-child(1) { animation-delay: 160ms; }
+.example-card:nth-child(2) { animation-delay: 200ms; }
+.example-card:nth-child(3) { animation-delay: 240ms; }
+.example-card:nth-child(4) { animation-delay: 280ms; }
+
+.thinking-dots { display: inline-flex; align-items: center; gap: 3px; color: var(--accent); }
+.thinking-dots i { width: 4px; height: 4px; border-radius: 50%; background: currentColor; animation: thinkingDot 1.2s ease-in-out infinite; }
+.thinking-dots i:nth-child(2) { animation-delay: 120ms; }
+.thinking-dots i:nth-child(3) { animation-delay: 240ms; }
+
+@keyframes thinkingDot {
+  0%, 60%, 100% { transform: translateY(0) scale(0.85); opacity: 0.55; }
+  30% { transform: translateY(-3px) scale(1.12); opacity: 1; }
+}
+
+:root, body, .shell, .workspace, .topbar, .history-rail, .sidebar-header, .history-rail-header,
+.compose-area, .composer, .segmented-control, .search-field, .mail-context, .budget-card, .profile-card {
+  transition: background-color var(--dur-base) ease, border-color var(--dur-base) ease, color var(--dur-base) ease;
+}
+
+.search-field { transition: background-color var(--dur-base) ease, color var(--dur-base) ease,
+  border-color var(--dur-fast) var(--ease-standard), box-shadow var(--dur-fast) var(--ease-standard); }
+
+@media (min-width: 761px) {
+  .sidebar { transition: background-color var(--dur-base) ease, border-color var(--dur-base) ease, color var(--dur-base) ease; }
+}
+
+.example-card, .app-card, .rail-item, .outline-link, .memory-list li, .trace-list button {
+  transition: border-color 200ms var(--ease-out-expo), box-shadow 200ms var(--ease-out-expo),
+    translate 200ms var(--ease-out-expo), background-color var(--dur-base) ease, color var(--dur-base) ease,
+    transform 110ms var(--ease-standard);
+}
+
+@media (hover: hover) {
+  .example-card:hover:not(:disabled), .app-card:hover, .rail-item:hover, .outline-link:hover:not(:disabled),
+  .memory-list li:hover, .trace-list button:hover:not(:disabled) {
+    translate: 0 -1px;
+    border-color: var(--border-strong);
+    box-shadow: var(--shadow-sm);
+  }
+  .rail-item[data-active="true"]:hover { border-color: var(--accent); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after, dialog::backdrop {
+    animation: none !important;
+    transition: none !important;
+  }
+  :where(.tool-card, .panel-disclosure, .mail-context)::details-content { transition: none; }
+  .example-card, .app-card, .rail-item, .outline-link, .memory-list li, .trace-list button { translate: none !important; }
+  button:active:not(:disabled) { transform: none; }
+}

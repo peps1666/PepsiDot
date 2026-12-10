@@ -2,7 +2,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Icon } from './icons.js';
 
 import { useLifetime } from './hooks/use-lifetime.js';
-import { errorMessage, type Api } from './lib/api.js';
+import { ApiError, errorMessage, type Api } from './lib/api.js';
+import { optionalApi } from './lib/optional-api.js';
 export type MailDigest = {
   id:string; account_id:string; from_addr:string; subject:string; received_at:number; privacy_level:string;
   urgency:'low'|'normal'|'urgent'; category:string; title:string; summary:string[]; action_items:string[];
@@ -43,6 +44,8 @@ export function AppsPanel({ api, revision, onFollow, desktop, onDesktop }: {
   const [digests,setDigests] = useState<MailDigest[]>([]);
   const [checks,setChecks] = useState<Record<string,Check>>({});
   const [working,setWorking] = useState<Record<string,boolean>>({});
+  const vaultSync = useRef(false);
+  const [syncingVaults, setSyncingVaults] = useState(false);
   const [error,setError] = useState('');
   const [tab,setTab] = useState<'apps'|'mail'>('apps');
   const [account,setAccount] = useState('');
@@ -108,6 +111,29 @@ export function AppsPanel({ api, revision, onFollow, desktop, onDesktop }: {
       if (!signal.aborted) setWorking(previous => ({ ...previous, [key]: false }));
     }
   };
+  const syncVaults = async (id: string) => {
+    if (vaultSync.current) return;
+    const { signal } = lifetime.current;
+    vaultSync.current = true;
+    setSyncingVaults(true);
+    setError('');
+    const key = 'vaults:' + id;
+    setChecks(previous => ({ ...previous, [key]: { detail: '正在同步本地知识库…' } }));
+    try {
+      await optionalApi('/api/apps/vaults/sync', 'POST', undefined, signal);
+      if (signal.aborted) return;
+      setChecks(previous => ({ ...previous, [key]: { detail: '本地知识库已同步' } }));
+      await inFlight.current?.request;
+      await refresh();
+    } catch (err) {
+      if (!signal.aborted) setChecks(previous => ({ ...previous, [key]: {
+        detail: err instanceof ApiError && err.status === 404 ? '当前网关尚不支持同步本地知识库' : errorMessage(err),
+      } }));
+    } finally {
+      vaultSync.current = false;
+      if (!signal.aborted) setSyncingVaults(false);
+    }
+  };
   const follow = async (id: string) => {
     const { signal } = lifetime.current;
     setError('');
@@ -154,6 +180,8 @@ export function AppsPanel({ api, revision, onFollow, desktop, onDesktop }: {
                   {kind !== 'browser' && <footer className="apps-controls app-card-actions">
                     <button type="button" disabled={working[key] || item.status === 'unconfigured'} onClick={() => void check(kind,item.id,'test')}>测试连接</button>
                     {kind === 'mail' && <button type="button" disabled={working[key]} onClick={() => void check(kind,item.id,'sync')}>立即同步</button>}
+                    {kind === 'vaults' && <button type="button" disabled={syncingVaults || working[key]}
+                      onClick={() => void syncVaults(item.id)}>立即同步</button>}
                   </footer>}
                 </article>;
               })}

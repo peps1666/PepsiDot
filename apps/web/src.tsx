@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } fro
 import { createRoot } from 'react-dom/client';
 import type { Conflict, Event, MailNotification, Mutation, Privacy, SessionSummary, Ticket } from '../../packages/shared/protocol.js';
 import { ChatView, scrollToTurn } from './components/chat-view.js';
+import { CommandPalette, type Command } from './components/command-palette.js';
 import { HistoryRail } from './components/history-rail.js';
 import { Modal } from './components/modal.js';
 import { NewSessionDialog } from './components/new-session-dialog.js';
@@ -14,9 +15,17 @@ import { SchedulePanel, TracePanel } from './operations.js';
 import { Approval } from './components/approval.js';
 import { ErrorBoundary } from './components/error-boundary.js';
 import { mergeSnapshot, useGatewayWs, type HistoryPage } from './hooks/use-gateway-ws.js';
-import { api, errorMessage } from './lib/api.js';
+import { ApiError, api, errorMessage } from './lib/api.js';
+import { optionalApi } from './lib/optional-api.js';
 import { storage } from './lib/storage.js';
 import './styles.css';
+
+type PendingApproval = { id: string; session: string; pendingCount: number; expiresAt: number };
+const mailSeenKey = 'pepsidot-mail-seen-at';
+const viewCommands = [
+  ['已连接应用', 'apps', 'apps mail'], ['记忆宫殿', 'memory', 'memory'],
+  ['定时任务', 'schedule', 'schedule jobs cron'], ['Trace 与费用', 'trace', 'trace cost'],
+] as const;
 
 function getInitialTheme(): Theme {
   return storage.get('pepsidot-theme') === 'dark' ? 'dark' : 'light';
@@ -38,6 +47,13 @@ function App() {
   const [sessionMail, setSessionMail] = useState<MailDigest>();
   const [mailNotice,setMailNotice] = useState<MailNotification>();
   const [mailRevision,setMailRevision] = useState(0);
+  const [unreadMail, setUnreadMail] = useState(0);
+  const previousDigests = useRef<Set<string> | undefined>(undefined);
+  const unreadDigests = useRef(new Set<string>());
+  const [approvalRevision, setApprovalRevision] = useState(0);
+  const [pendingApprovals, setPendingApprovals] = useState<PendingApproval[]>([]);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [traceTurn, setTraceTurn] = useState<string>();
   const [desktop,setDesktop] = useState(() => storage.get('pepsidot-desktop-mail') === 'true');
   const [revision, setRevision] = useState(0);
   const [cursor, setCursor] = useState<number | null>(null);
@@ -50,7 +66,7 @@ function App() {
   const railWrap = useRef<HTMLDivElement>(null);
   const scheduledDraft = useRef<{ key: string; text: string; timer: ReturnType<typeof setTimeout> } | undefined>(undefined);
   const pendingDrafts = useRef(new Map<string, Promise<unknown>>());
-  const [newSessionOpen, setNewSessionOpen] = useState(false);
+  const [newSessionMode, setNewSessionMode] = useState<'normal' | 'private'>();
   const [announcement, setAnnouncement] = useState('');
 
   const session = '/api/sessions/' + sessionKey;
@@ -73,13 +89,62 @@ function App() {
     if (profileDirty.current) setLeaveProfile(() => change);
     else change();
   };
-  const goTo = (next: View) => navigate(() => { setView(next); setMenuOpen(false); });
+  const goTo = (next: View) => navigate(() => { setView(next); setTraceTurn(undefined); setMenuOpen(false); });
   const [filter, setFilter] = useState(() => new URLSearchParams(location.search).get('q') ?? '');
   const [searchResult, setSearchResult] = useState<{ query: string; page: HistoryPage }>();
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState('');
   const hasOlderHistory = cursor !== null;
   const activeRequest = useRef<string | undefined>(undefined);
+  const optionalApprovalsMissing = useRef(false);
+
+  useEffect(() => {
+    if (optionalApprovalsMissing.current) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    void optionalApi<{ tickets: PendingApproval[] }>('/api/approvals/pending', 'GET', undefined, signal)
+      .then(result => { if (!signal.aborted) setPendingApprovals(result.tickets); })
+      .catch(error => {
+        if (signal.aborted) return;
+        if (error instanceof ApiError && error.status === 404) optionalApprovalsMissing.current = true;
+      });
+    return () => controller.abort();
+  }, [approvalRevision]);
+
+  useEffect(() => {
+    const refresh = () => { if (!document.hidden) setApprovalRevision(value => value + 1); };
+    const timer = setInterval(refresh, 30_000);
+    document.addEventListener('visibilitychange', refresh);
+    return () => { clearInterval(timer); document.removeEventListener('visibilitychange', refresh); };
+  }, []);
+
+  const appsOpen = view.kind === 'apps';
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    if (appsOpen) {
+      const seen = Number(storage.get(mailSeenKey)) || 0;
+      storage.set(mailSeenKey, String(Math.max(seen, Date.now())));
+      unreadDigests.current.clear();
+      setUnreadMail(0);
+    }
+    void api<MailDigest[]>('/api/mail/digests?limit=200&valuableOnly=1', 'GET', undefined, signal)
+      .then(rows => {
+        if (signal.aborted) return;
+        const cutoff = Number(storage.get(mailSeenKey)) || 0;
+        const previous = previousDigests.current;
+        previousDigests.current = new Set(rows.map(row => row.id));
+        if (appsOpen) {
+          storage.set(mailSeenKey, String(rows.reduce((at, row) => Math.max(at, row.received_at), cutoff)));
+        } else {
+          const unread = rows.filter(row => row.received_at > cutoff || unreadDigests.current.has(row.id) ||
+            (previous && !previous.has(row.id)));
+          unreadDigests.current = new Set(unread.map(row => row.id));
+          setUnreadMail(unread.length);
+        }
+      }).catch(() => {});
+    return () => controller.abort();
+  }, [appsOpen, mailRevision]);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -114,10 +179,10 @@ function App() {
     if (!matchMedia('(min-width: 1100px)').matches) toggleRail(false);
   };
   const newSession = () => {
-    setNewSessionOpen(true);
+    setNewSessionMode('normal');
     setMenuOpen(false);
   };
-  const persistDraft = (key: string, value: string) => {
+  const persistDraft = useCallback((key: string, value: string) => {
     const draftKey = 'pepsidot-draft:' + key;
     const requests = pendingDrafts.current;
     const request = Promise.resolve(requests.get(key)).catch(() => {}).then(async () => {
@@ -126,8 +191,8 @@ function App() {
     }).catch(() => {});
     requests.set(key,request);
     void request.finally(() => { if (requests.get(key) === request) requests.delete(key); });
-  };
-  const updateDraft = (text: string) => {
+  }, []);
+  const updateDraft = useCallback((text: string) => {
     draftEdits.current++;
     setDraft(text);
     storage.set('pepsidot-draft:' + sessionKey, text);
@@ -137,7 +202,7 @@ function App() {
       persistDraft(sessionKey, text);
     }, 500);
     scheduledDraft.current = { key: sessionKey, text, timer };
-  };
+  }, [sessionKey, persistDraft]);
 
   useEffect(() => {
     storage.set('pepsidot-last-session', sessionKey);
@@ -146,6 +211,11 @@ function App() {
   const connected = useGatewayWs(sessionKey, (item, firstSnapshot) => {
     if (activeSession.current !== sessionKey) return;
     if (item.type === 'notification') {
+      if (item.source === 'system') {
+        setAnnouncement(item.text);
+        return;
+      }
+      if (item.source !== 'mail') return;
       setMailNotice(item);
       setMailRevision(value => value + 1);
       if ('Notification' in window && Notification.permission === 'granted' && storage.get('pepsidot-desktop-mail') === 'true') {
@@ -154,6 +224,8 @@ function App() {
       return;
     }
     if (item.type === 'snapshot') {
+      setApprovalRevision(value => value + 1);
+      setMailRevision(value => value + 1);
       if (firstSnapshot) {
         const local = scheduledDraft.current;
         const saved = (local?.key === sessionKey ? local.text : undefined) ?? storage.get('pepsidot-draft:' + sessionKey);
@@ -170,11 +242,23 @@ function App() {
       setTickets(previous => ({ ...previous, ...Object.fromEntries(item.tickets.map(ticket => [ticket.id, ticket])) }));
       sessionIsPrivate.current = item.session?.privacy_mode === 'STRICT_LOCAL' || sessionKey.startsWith('private-');
       setPrivacy(sessionIsPrivate.current ? 'STRICT_LOCAL' : item.privacy);
-      if (activeRequest.current && item.events.some(event => event.type === 'start' && event.requestId === activeRequest.current)) setPending(false);
+      if (activeRequest.current && item.events.some(event => event.type === 'start' && event.requestId === activeRequest.current)) {
+        activeRequest.current = undefined;
+        setPending(false);
+      }
+      return;
+    }
+    if (item.type === 'mutation') {
+      setMutations(old => ({ ...old, [item.mutation.id]: item.mutation }));
+      setEvents(previous => previous.some(event => event.type === 'mutation' && event.mutation.id === item.mutation.id)
+        ? previous : [...previous, item]);
       return;
     }
     setEvents(previous => [...previous, item]);
-    if (item.type === 'start' && item.requestId === activeRequest.current) setPending(false);
+    if (item.type === 'start' && activeRequest.current && item.requestId === activeRequest.current) {
+      activeRequest.current = undefined;
+      setPending(false);
+    }
     if (item.type === 'privacy') setPrivacy(sessionIsPrivate.current ? 'STRICT_LOCAL' : item.privacy);
     if (item.type === 'error') setAnnouncement(item.text);
     if (item.type === 'done') {
@@ -182,8 +266,8 @@ function App() {
       setAnnouncement(({ finished: '回复已完成', cancelled: '回复已停止', failed: '回复失败', interrupted: '回复已中断' })[item.status]);
       refreshSessions();
     }
-    if (item.type === 'mutation') setMutations(old => ({ ...old, [item.mutation.id]: item.mutation }));
     if (item.type === 'approval') {
+      setApprovalRevision(value => value + 1);
       setTickets(old => ({ ...old, [item.ticket.id]: item.ticket }));
       if (item.ticket.items.some(entry => entry.status === 'PENDING')) setTicketId(item.ticket.id);
     }
@@ -225,7 +309,13 @@ function App() {
 
   useEffect(() => {
     const escape = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || event.defaultPrevented || document.querySelector('dialog[open]')) return;
+      if (event.defaultPrevented || document.querySelector('dialog[open]')) return;
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault();
+        setPaletteOpen(true);
+        return;
+      }
+      if (event.key !== 'Escape') return;
       if (menuOpen) {
         setMenuOpen(false);
         document.querySelector<HTMLButtonElement>('.mobile-menu-btn')?.focus();
@@ -262,11 +352,9 @@ function App() {
           ? '仅本地推理'
           : '公开会话';
 
-  const send = async (event: FormEvent, action: 'chat' | 'steer' = 'chat') => {
-    event.preventDefault();
-    const text = draft.trim();
+  const submitMessage = useCallback(async (text: string, action: 'chat' | 'steer', fromComposer: boolean, localOnly = false) => {
     const edit = draftEdits.current;
-    if (!text || !connected) return;
+    if (!text.trim() || !connected || (!fromComposer && (busy || activeRequest.current))) return;
     setNotice('');
     setAnnouncement('');
     const requestId = crypto.randomUUID();
@@ -275,22 +363,33 @@ function App() {
       setPending(true);
     }
     try {
-      if (/^(?:停|停止|取消|\/stop)$/i.test(text)) {
+      if (fromComposer && /^(?:停|停止|取消|\/stop)$/i.test(text)) {
         await api(session + '/cancel', 'POST');
-        if (activeSession.current === sessionKey) setPending(false);
+        if (activeSession.current === sessionKey) {
+          activeRequest.current = undefined;
+          setPending(false);
+        }
       } else {
-        await api(`${session}/${action}`, 'POST', { text, strict, requestId });
+        await api(`${session}/${action}`, 'POST', { text, strict: strict || localOnly, requestId });
       }
-      if (draftEdits.current === edit) {
+      if (fromComposer && draftEdits.current === edit) {
         if (activeSession.current === sessionKey) updateDraft('');
         else { storage.set('pepsidot-draft:' + sessionKey,''); persistDraft(sessionKey,''); }
       }
     } catch (error) {
       if (activeSession.current === sessionKey) {
+        activeRequest.current = undefined;
         setPending(false);
         report(error);
       }
     }
+  }, [connected, busy, session, sessionKey, strict, updateDraft, persistDraft, report]);
+  const resubmit = useCallback((text: string, localOnly: boolean) => {
+    void submitMessage(text, 'chat', false, localOnly);
+  }, [submitMessage]);
+  const send = (event: FormEvent, action: 'chat' | 'steer' = 'chat') => {
+    event.preventDefault();
+    return submitMessage(draft.trim(), action, true);
   };
 
   const switchSession = (key: string) => {
@@ -420,6 +519,48 @@ function App() {
     if (jump === id) scrollToTurn(id);
   };
 
+  const toggleTheme = () => setTheme(current => current === 'dark' ? 'light' : 'dark');
+  const selectSession = (key: string) => navigate(() => switchSession(key));
+  const exportMarkdown = async () => {
+    const response = await fetch(session + '/transcript?format=md');
+    if (!response.ok) throw new Error(`无法导出会话（HTTP ${response.status}）`);
+    if (!response.headers.get('content-type')?.includes('text/markdown')) {
+      throw new Error('当前网关尚不支持导出 Markdown');
+    }
+    const url = URL.createObjectURL(await response.blob());
+    const download = document.createElement('a');
+    download.href = url;
+    download.download = sessionKey.replaceAll(':', '-') + '.md';
+    download.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+  const commands: Command[] = [
+    { id: 'main', label: '主会话', detail: '会话', keywords: 'main', run: () => selectSession('main') },
+    ...recentSessions.filter(item => item.id !== 'main' && !item.archived).slice(0, 12).map(item => ({
+      id: `session:${item.id}`, label: item.title || item.id, detail: '最近会话', keywords: item.id,
+      run: () => selectSession(item.id),
+    })),
+    ...viewCommands.map(([label, kind, keywords]) => ({ id: kind, label, detail: '工作台', keywords, run: () => goTo({ kind }) })),
+    ...(['SOUL.md', 'USER.md', 'HEARTBEAT.md'] as const).map(name => ({
+      id: name, label: name, detail: '画像', run: () => {
+        if (view.kind !== 'profile' || view.name !== name) goTo({ kind: 'profile', name });
+      },
+    })),
+    { id: 'new', label: '新建会话', keywords: 'new session', run: newSession },
+    { id: 'private', label: '新建私密会话', keywords: 'private', run: () => { setNewSessionMode('private'); setMenuOpen(false); } },
+    { id: 'theme', label: theme === 'dark' ? '切换浅色主题' : '切换深色主题', keywords: 'theme', run: toggleTheme },
+    { id: 'history', label: '切换对话记录栏', keywords: 'history', run: () => navigate(() => {
+      setView({ kind: 'chat' }); setMenuOpen(false); toggleRail(!rail);
+    }) },
+    { id: 'export', label: '导出当前会话 Markdown', keywords: 'export download', run: () => void exportMarkdown().catch(report) },
+  ];
+  const pendingBySession = new Map<string, number>();
+  for (const item of pendingApprovals) {
+    if (item.session !== sessionKey && item.expiresAt > Date.now()) {
+      pendingBySession.set(item.session, (pendingBySession.get(item.session) ?? 0) + item.pendingCount);
+    }
+  }
+
   const headerMeta: { title: string; subtitle: string; icon: IconName; tone?: 'vault' | 'neutral' } =
     view.kind === 'apps' ? { title:'已连接应用', subtitle:'连接状态与邮箱摘要', icon:'folder' } : view.kind === 'memory'
       ? { title: '记忆宫殿', subtitle: '长期事实、偏好与夜间整理回溯', icon: 'memory' }
@@ -428,7 +569,8 @@ function App() {
         : view.kind === 'trace'
           ? { title: 'Trace 与费用', subtitle: '预算额度、模型明细与脱敏回合回放', icon: 'trace' }
           : view.kind === 'profile'
-            ? { title: view.name, subtitle: '本地智能体画像配置', icon: view.name === 'SOUL.md' ? 'file' : 'person' }
+            ? { title: view.name, subtitle: view.name === 'HEARTBEAT.md' ? '心跳巡检指令' : '本地智能体画像配置',
+              icon: view.name === 'HEARTBEAT.md' ? 'clock' : view.name === 'USER.md' ? 'person' : 'file' }
             : {
                 title: sessionInfo?.title ?? (sessionKey === 'main' ? '主会话' : sessionKey),
                 subtitle: privateLane ? '私密隔离通道 · 仅本地模型推理' : '跨端同步会话 · 工作区可读写',
@@ -447,11 +589,13 @@ function App() {
         filter={filter}
         workspace={workspace}
         session={session}
-        onTheme={() => setTheme(current => current === 'dark' ? 'light' : 'dark')}
+        unreadMail={unreadMail}
+        onTheme={toggleTheme}
         onCloseMenu={() => setMenuOpen(false)}
-        onSession={key => navigate(() => switchSession(key))}
+        onSession={selectSession}
         onNew={newSession}
         onView={goTo}
+        onExportMarkdown={event => { event.preventDefault(); void exportMarkdown().catch(report); }}
         onFilter={value => navigate(() => { setFilter(value); setView({ kind: 'chat' }); })}
       />
 
@@ -477,6 +621,8 @@ function App() {
             </div>
           </div>
           <div className="topbar-right">
+            <button type="button" className="icon-button" aria-label="打开命令面板" title="命令面板（Ctrl/Cmd+K）"
+              aria-keyshortcuts="Control+k Meta+k" onClick={() => setPaletteOpen(true)}><Icon name="search" /></button>
             {view.kind === 'chat' && <button ref={railToggle} className="btn-sm ghost history-toggle" type="button" aria-expanded={rail} aria-controls="history-panel" onClick={() => toggleRail(!rail)}>
               <Icon name="panelRight" />
               对话记录
@@ -499,6 +645,12 @@ function App() {
         </header>
 
         <div className="toast-stack">
+        {pendingBySession.size > 0 && <div className="approval-jump" aria-label="其他会话的待审批操作">
+          {[...pendingBySession].map(([key, count]) => <button key={key} type="button" className="btn-sm"
+            onClick={() => selectSession(key)}>
+            <Icon name="shield" />{key === 'main' ? '主会话' : recentSessions.find(item => item.id === key)?.title || key} · {count} 项待审批
+          </button>)}
+        </div>}
         {notice && <div className="workbench-toast" role="alert">
           <span>{notice}</span>
           <button type="button" aria-label="关闭错误提示" onClick={() => setNotice('')}><Icon name="close" /></button>
@@ -528,6 +680,7 @@ function App() {
                 highlightedTurn={jump}
                 onEarlier={cursor ? () => loadEarlier(cursor).catch(report) : undefined}
                 onRetry={retry}
+                onResubmit={resubmit}
                 mutations={mutations}
                 tickets={tickets}
                 privacy={privacy}
@@ -553,8 +706,10 @@ function App() {
           {view.kind === 'apps' && <AppsPanel api={api} revision={mailRevision} onFollow={followMail}
             desktop={desktop} onDesktop={() => void toggleDesktop()} />}
           {view.kind === 'memory' && <MemoryPanel api={api} />}
-          {view.kind === 'schedule' && <SchedulePanel api={api} />}
-          {view.kind === 'trace' && <TracePanel api={api} />}
+          {view.kind === 'schedule' && <SchedulePanel api={api} onSession={selectSession}
+            onHeartbeat={() => goTo({ kind: 'profile', name: 'HEARTBEAT.md' })}
+            onTrace={id => { setTraceTurn(id); setView({ kind: 'trace' }); }} />}
+          {view.kind === 'trace' && <TracePanel api={api} initialTurn={traceTurn} />}
           {view.kind === 'profile' && (
             <ProfileView name={view.name} onDirty={dirty => { profileDirty.current = dirty; }} />
           )}
@@ -573,11 +728,14 @@ function App() {
         </>}
       </main>
 
-      {newSessionOpen && <NewSessionDialog
-        onClose={() => setNewSessionOpen(false)}
+      {paletteOpen && <CommandPalette commands={commands} close={() => setPaletteOpen(false)} />}
+
+      {newSessionMode && <NewSessionDialog
+        initialPrivate={newSessionMode === 'private'}
+        onClose={() => setNewSessionMode(undefined)}
         onCreated={created => {
           setRevision(value => value + 1);
-          setNewSessionOpen(false);
+          setNewSessionMode(undefined);
           navigate(() => {
             switchSession(created.id);
             closeRailOnNarrowScreen();
@@ -592,6 +750,7 @@ function App() {
           close={() => setTicketId(undefined)}
           commit={async selected => {
             const ticket = (await api(`/api/approvals/${openTicket.id}`, 'POST', { selected })) as Ticket;
+            setApprovalRevision(value => value + 1);
             setTickets(old =>
               old[ticket.id]?.items.every(item => item.status !== 'PENDING' && item.status !== 'DISPATCHING')
                 ? old

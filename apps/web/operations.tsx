@@ -5,6 +5,7 @@ import { CopyButton } from './components/copy-button.js';
 import { Modal } from './components/modal.js';
 import { useLifetime } from './hooks/use-lifetime.js';
 import { ApiError, errorMessage, type Api } from './lib/api.js';
+import { optionalApi } from './lib/optional-api.js';
 
 type Job = {
   id: string;
@@ -13,6 +14,8 @@ type Job = {
   prompt: string;
   cron_expr?: string;
   next_run_at: number;
+  last_run_at?: number | null;
+  session_key?: string;
   status: string;
   timezone: string;
   target_channel: string;
@@ -23,6 +26,61 @@ type Job = {
   misfire_policy: string;
   catchup_window_sec: number;
 };
+
+type JobRun = {
+  id: string; turn_id?: string | null; outcome: string; started_at: number; finished_at: number | null;
+  is_catchup: number; missed_runs: number; notified: number;
+};
+
+const runOutcomes: Record<string, [label: string, tone: string]> = {
+  running: ['运行中', 'amber'], succeeded: ['成功', 'green'], silent_ok: ['完成，无需通知', 'green'],
+  failed: ['失败', 'red'], skipped_budget: ['预算跳过', 'amber'], skipped_expired: ['超出补偿窗口', 'neutral'],
+};
+
+const jobPath = (job: Job) => '/api/schedule/' + encodeURIComponent(job.id);
+
+function RunHistory({ api, job, close, onTrace, onSession }: {
+  api: Api; job: Job; close: () => void; onTrace: (id: string) => void; onSession: (id: string) => void;
+}) {
+  const [runs, setRuns] = useState<JobRun[]>();
+  const [failure, setFailure] = useState('');
+  const sessionKey = job.session_key;
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    void api<JobRun[]>(jobPath(job) + '/runs?limit=30', 'GET', undefined, signal)
+      .then(rows => { if (!signal.aborted) setRuns(rows); })
+      .catch(error => { if (!signal.aborted) setFailure(errorMessage(error)); });
+    return () => controller.abort();
+  }, [api, job]);
+
+  return <Modal title={`执行记录 · ${job.name}`} icon="clock" wide close={close}>
+    {failure ? <p className="error" role="alert">{failure}</p>
+      : !runs ? <p role="status">正在加载执行记录…</p>
+      : !runs.length ? <p className="panel-empty">暂无执行记录</p>
+      : <div className="table-frame"><table>
+        <thead><tr>{['结果', '开始时间', '结束时间', '耗时', '补跑', '通知', '回放'].map(label =>
+          <th key={label} scope="col">{label}</th>)}</tr></thead>
+        <tbody>{runs.map(run => {
+          const [label, tone] = runOutcomes[run.outcome] ?? [run.outcome, 'neutral'];
+          const turnId = run.turn_id;
+          const timestamp = (at: number) => <time dateTime={new Date(at).toISOString()}>{new Date(at).toLocaleString('zh-CN')}</time>;
+          return <tr key={run.id}>
+            <td><span className={`pill ${tone}`}>{label}</span></td>
+            <td>{timestamp(run.started_at)}</td>
+            <td>{run.finished_at == null ? '—' : timestamp(run.finished_at)}</td>
+            <td>{run.finished_at == null ? '—' : `${((run.finished_at - run.started_at) / 1000).toFixed(1)} 秒`}</td>
+            <td>{run.is_catchup ? `补跑 · 错过 ${run.missed_runs} 次` : '常规'}</td>
+            <td>{run.notified ? '已通知' : '未通知'}</td>
+            <td>{turnId ? <button type="button" className="btn-sm" onClick={() => onTrace(turnId)}>查看 Trace</button> : '—'}</td>
+          </tr>;
+        })}</tbody>
+      </table></div>}
+    {sessionKey && <footer className="dialog-actions">
+      <button type="button" onClick={() => onSession(sessionKey)}>打开任务会话</button>
+    </footer>}
+  </Modal>;
+}
 
 type Trace = {
   turn_id: string;
@@ -117,11 +175,14 @@ function LocalNotice({ text, createdAt }: { text: string; createdAt: number }) {
   </li>;
 }
 
-export function SchedulePanel({ api }: { api: Api }) {
+export function SchedulePanel({ api, onHeartbeat, onTrace, onSession }: {
+  api: Api; onHeartbeat: () => void; onTrace: (id: string) => void; onSession: (id: string) => void;
+}) {
   const [jobs, setJobs] = useState<Job[]>([]);
   const [notice, setNotice] = useState('');
   const [edit, setEdit] = useState<Job>();
   const [showForm, setShowForm] = useState(false);
+  const [historyJob, setHistoryJob] = useState<Job>();
   const [kind, setKind] = useState<'cron' | 'once'>('cron');
   const [notifications, setNotifications] = useState<{ id: string; createdAt: number; text: string }[]>([]);
 
@@ -201,18 +262,10 @@ export function SchedulePanel({ api }: { api: Api }) {
   };
 
   const action = (job: Job, mode: 'pause' | 'resume' | 'delete') => run(async signal => {
-    const path = '/api/schedule/' + encodeURIComponent(job.id);
+    const path = jobPath(job);
     if (mode === 'resume') {
-      try {
-        const result = await api(path + '/resume', 'POST', undefined, signal);
-        if (result?.resumed === false) throw new Error('未找到可恢复的任务');
-      } catch (error) {
-        if (!(error instanceof ApiError) || error.status !== 404 || signal.aborted) throw error;
-        await api('/api/schedule', 'POST', {
-          confirmL2: Boolean(job.allow_l2_approval),
-          job: { ...job, allow_l2_approval: Boolean(job.allow_l2_approval), requires_network: Boolean(job.requires_network) },
-        }, signal);
-      }
+      const result = await api(path + '/resume', 'POST', undefined, signal);
+      if (result?.resumed === false) throw new Error('未找到可恢复的任务');
     } else {
       const result = mode === 'pause'
         ? await api(path + '/pause', 'POST', undefined, signal)
@@ -222,12 +275,25 @@ export function SchedulePanel({ api }: { api: Api }) {
     if (!signal.aborted) setNotice({ pause: '已暂停', resume: '已恢复', delete: '已删除' }[mode]);
   });
 
+  const runNow = (job: Job) => run(async signal => {
+    try {
+      await optionalApi(jobPath(job) + '/run', 'POST', undefined, signal);
+      if (!signal.aborted) setNotice(`已提交运行 · ${job.name}`);
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 404 && error.message !== '任务不存在') {
+        throw new Error('当前网关尚不支持立即运行');
+      }
+      throw error;
+    }
+  });
+
   return (
     <div className="page-scroll">
       <div className="page-inner">
         <div className="page-banner">
           <p>配置 Cron 周期任务、一次性日程与后台巡检通知，支持断网补偿与权限上限控制。</p>
           <div className="row-actions">
+            <button type="button" onClick={onHeartbeat}><Icon name="file" />编辑 HEARTBEAT.md</button>
             <button type="button" disabled={working} onClick={() => void run(async () => {})}>
               <Icon name="refresh" />
               刷新
@@ -416,8 +482,10 @@ export function SchedulePanel({ api }: { api: Api }) {
                           )}
                         </span>
                       </small>
-                      {job.kind !== 'heartbeat' && job.id !== 'consolidation' && (
-                        <div className="row-actions">
+                      <div className="row-actions">
+                        <button type="button" onClick={() => setHistoryJob(job)}>执行记录</button>
+                        <button type="button" disabled={working} onClick={() => void runNow(job)}>立即运行</button>
+                        {job.kind !== 'heartbeat' && job.id !== 'consolidation' && <>
                           <button
                             type="button"
                             onClick={() => {
@@ -444,9 +512,12 @@ export function SchedulePanel({ api }: { api: Api }) {
                             <Icon name="trash" />
                             删除
                           </button>
-                        </div>
-                      )}
+                        </>}
+                      </div>
                     </div>
+                    <small className="memory-meta">上次执行 {job.last_run_at == null ? '尚未执行' : <time dateTime={new Date(job.last_run_at).toISOString()}>
+                      {new Date(job.last_run_at).toLocaleString('zh-CN', { timeZone: job.timezone })}
+                    </time>}</small>
                   </li>
                 ))}
               </ul>
@@ -472,6 +543,8 @@ export function SchedulePanel({ api }: { api: Api }) {
             )}
           </section>
         </div>
+        {historyJob && <RunHistory api={api} job={historyJob} close={() => setHistoryJob(undefined)}
+          onTrace={onTrace} onSession={onSession} />}
         {confirmation && <Modal title="确认操作" icon="alert" tone="amber" close={() => setConfirmation(undefined)}>
           <p>{confirmation.text}</p>
           <footer className="dialog-actions">
@@ -508,12 +581,12 @@ function BudgetCard({ title, date, period }: { title: string; date: string; peri
   );
 }
 
-export function TracePanel({ api }: { api: Api }) {
+export function TracePanel({ api, initialTurn }: { api: Api; initialTurn?: string }) {
   const [traces, setTraces] = useState<Trace[]>([]);
   const [budget, setBudget] = useState<Report>();
   const [detail, setDetail] = useState<Trace & { prompts: unknown[]; steps: unknown[]; memories: string[] }>();
   const [failure, setFailure] = useState('');
-  const [selection, setSelection] = useState<string>();
+  const [selection, setSelection] = useState(initialTurn);
   const [refresh, setRefresh] = useState(0);
   const [query, setQuery] = useState('');
   const [loadingDetail, setLoadingDetail] = useState(false);
@@ -530,10 +603,11 @@ export function TracePanel({ api }: { api: Api }) {
       setTraces(nextTraces);
       setBudget(nextBudget);
       setFailure('');
-      setSelection(current => nextTraces.some(trace => trace.turn_id === current) ? current : nextTraces[0]?.turn_id);
+      setSelection(current => current && (current === initialTurn || nextTraces.some(trace => trace.turn_id === current))
+        ? current : nextTraces[0]?.turn_id);
     }).catch(error => { if (!signal.aborted) setFailure(errorMessage(error)); });
     return () => controller.abort();
-  }, [api, refresh]);
+  }, [api, refresh, initialTurn]);
 
   useEffect(() => {
     if (!selection) return;
@@ -624,7 +698,7 @@ export function TracePanel({ api }: { api: Api }) {
         <div className="search-field trace-search"><Icon name="search" />
           <input aria-label="搜索 Trace" placeholder="按会话、隐私等级或模型槽搜索…" value={query} onChange={event => setQuery(event.target.value)} />
         </div>
-        {filtered.length > 0 ? (
+        {filtered.length > 0 || (!term && selection) ? (
           <div className="trace-workspace">
             <ul className="trace-list">
               {filtered.map(trace => (
