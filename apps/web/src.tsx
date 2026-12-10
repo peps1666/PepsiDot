@@ -3,11 +3,15 @@ import { createRoot } from 'react-dom/client';
 import type { Conflict, Event, MailNotification, Mutation, Privacy, SessionSummary, Ticket } from '../../packages/shared/protocol.js';
 import { ChatView, scrollToTurn } from './components/chat-view.js';
 import { CommandPalette, type Command } from './components/command-palette.js';
+import { composerLimit } from './components/composer-workspace.js';
 import { HistoryRail } from './components/history-rail.js';
 import { Modal } from './components/modal.js';
 import { NewSessionDialog } from './components/new-session-dialog.js';
 import { ProfileView } from './components/profile-view.js';
 import { Sidebar, type Theme, type View } from './components/sidebar.js';
+import { ShortcutsModal } from './components/shortcuts-modal.js';
+import { SystemPanel } from './components/system-panel.js';
+import { WorkspaceDrawer } from './components/workspace-drawer.js';
 import { Icon, type IconName } from './icons.js';
 import { AppsPanel, MailDetails, type MailDigest } from './apps-panel.js';
 import { MemoryPanel } from './memory-panel.js';
@@ -22,11 +26,19 @@ import { storage } from './lib/storage.js';
 import './styles.css';
 
 type PendingApproval = { id: string; session: string; pendingCount: number; expiresAt: number };
+type SyncFrame = {
+  type: 'sync';
+  topic: 'sessions' | 'memories' | 'skills' | 'schedule' | 'approvals' | 'profiles' | 'apps' | 'workspace';
+  session?: string;
+  action?: string;
+};
+type GatewayMessage = Parameters<Parameters<typeof useGatewayWs>[1]>[0];
 const mailSeenKey = 'pepsidot-mail-seen-at';
 const viewCommands = [
   ['已连接应用', 'apps', 'apps mail'], ['记忆宫殿', 'memory', 'memory'],
   ['定时任务', 'schedule', 'schedule jobs cron'], ['Trace 与费用', 'trace', 'trace cost'],
   ['技能库', 'skills', 'skills'],
+  ['系统诊断', 'system', 'system diagnostics logs'],
 ] as const;
 
 function getInitialTheme(): Theme {
@@ -49,12 +61,16 @@ function App() {
   const [sessionMail, setSessionMail] = useState<MailDigest>();
   const [mailNotice,setMailNotice] = useState<MailNotification>();
   const [mailRevision,setMailRevision] = useState(0);
+  const [appsRevision, setAppsRevision] = useState(0);
+  const [workspaceRevision, setWorkspaceRevision] = useState(0);
   const [unreadMail, setUnreadMail] = useState(0);
   const previousDigests = useRef<Set<string> | undefined>(undefined);
   const unreadDigests = useRef(new Set<string>());
   const [approvalRevision, setApprovalRevision] = useState(0);
   const [pendingApprovals, setPendingApprovals] = useState<PendingApproval[]>([]);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [workspaceOpen, setWorkspaceOpen] = useState(false);
   const [traceTurn, setTraceTurn] = useState<string>();
   const [desktop,setDesktop] = useState(() => storage.get('pepsidot-desktop-mail') === 'true');
   const [revision, setRevision] = useState(0);
@@ -98,27 +114,28 @@ function App() {
   const [searchError, setSearchError] = useState('');
   const hasOlderHistory = cursor !== null;
   const activeRequest = useRef<string | undefined>(undefined);
-  const optionalApprovalsMissing = useRef(false);
+  const [optionalApprovalsMissing, setOptionalApprovalsMissing] = useState(false);
 
   useEffect(() => {
-    if (optionalApprovalsMissing.current) return;
+    if (optionalApprovalsMissing) return;
     const controller = new AbortController();
     const { signal } = controller;
     void optionalApi<{ tickets: PendingApproval[] }>('/api/approvals/pending', 'GET', undefined, signal)
       .then(result => { if (!signal.aborted) setPendingApprovals(result.tickets); })
       .catch(error => {
         if (signal.aborted) return;
-        if (error instanceof ApiError && error.status === 404) optionalApprovalsMissing.current = true;
+        if (error instanceof ApiError && error.status === 404) setOptionalApprovalsMissing(true);
       });
     return () => controller.abort();
-  }, [approvalRevision]);
+  }, [approvalRevision, optionalApprovalsMissing]);
 
   useEffect(() => {
+    if (optionalApprovalsMissing) return;
     const refresh = () => { if (!document.hidden) setApprovalRevision(value => value + 1); };
     const timer = setInterval(refresh, 30_000);
     document.addEventListener('visibilitychange', refresh);
     return () => { clearInterval(timer); document.removeEventListener('visibilitychange', refresh); };
-  }, []);
+  }, [optionalApprovalsMissing]);
 
   const appsOpen = view.kind === 'apps';
   useEffect(() => {
@@ -210,8 +227,27 @@ function App() {
     storage.set('pepsidot-last-session', sessionKey);
   }, [sessionKey]);
 
-  const connected = useGatewayWs(sessionKey, (item, firstSnapshot) => {
+  const connected = useGatewayWs(sessionKey, (item: GatewayMessage | SyncFrame, firstSnapshot) => {
     if (activeSession.current !== sessionKey) return;
+    if (item.type === 'sync') {
+      if (item.topic === 'sessions') {
+        if (item.action === 'purged' && item.session) {
+          storage.remove('pepsidot-draft:' + item.session);
+          if (item.session === sessionKey) {
+            if (sessionKey === 'main') resetMain();
+            else switchSession('main', true);
+            setRevision(value => value + 1);
+            return;
+          }
+        }
+        if (item.session === sessionKey) refreshSessions();
+        else setRevision(value => value + 1);
+      }
+      if (item.topic === 'approvals' && !optionalApprovalsMissing) setApprovalRevision(value => value + 1);
+      if (item.topic === 'apps') setAppsRevision(value => value + 1);
+      if (item.topic === 'workspace') setWorkspaceRevision(value => value + 1);
+      return;
+    }
     if (item.type === 'notification') {
       if (item.source === 'system') {
         setAnnouncement(item.text);
@@ -226,7 +262,7 @@ function App() {
       return;
     }
     if (item.type === 'snapshot') {
-      setApprovalRevision(value => value + 1);
+      if (!optionalApprovalsMissing) setApprovalRevision(value => value + 1);
       setMailRevision(value => value + 1);
       if (firstSnapshot) {
         const local = scheduledDraft.current;
@@ -310,11 +346,20 @@ function App() {
   }, [session, sessionKey, filter, revision, hasOlderHistory]);
 
   useEffect(() => {
-    const escape = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || document.querySelector('dialog[open]')) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing) return;
+      const dialogOpen = document.querySelector('dialog[open]');
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+        if (dialogOpen && !paletteOpen) return;
         event.preventDefault();
-        setPaletteOpen(true);
+        if (!event.repeat) setPaletteOpen(open => !open);
+        return;
+      }
+      if (dialogOpen) return;
+      if (event.key === '?' && !event.ctrlKey && !event.metaKey && !event.altKey &&
+        !(event.target instanceof Element && event.target.closest('input, textarea, select, [contenteditable]'))) {
+        event.preventDefault();
+        setShortcutsOpen(true);
         return;
       }
       if (event.key !== 'Escape') return;
@@ -326,9 +371,9 @@ function App() {
         railToggle.current?.focus();
       }
     };
-    window.addEventListener('keydown', escape);
-    return () => window.removeEventListener('keydown', escape);
-  }, [menuOpen, rail, view.kind]);
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [menuOpen, rail, view.kind, paletteOpen]);
 
   const report = useCallback((error: unknown) => setNotice(errorMessage(error)), []);
 
@@ -394,7 +439,7 @@ function App() {
     return submitMessage(draft.trim(), action, true);
   };
 
-  const switchSession = (key: string) => {
+  const switchSession = (key: string, discardDraft = false) => {
     setView({ kind: 'chat' });
     setMenuOpen(false);
     if (key === sessionKey) return;
@@ -414,7 +459,7 @@ function App() {
     const saved = (local?.key === sessionKey ? local.text : undefined) ?? storage.get('pepsidot-draft:' + sessionKey);
     clearTimeout(local?.timer);
     scheduledDraft.current = undefined;
-    if (saved !== null) {
+    if (!discardDraft && saved !== null) {
       persistDraft(sessionKey, saved);
     }
     setDraft(storage.get('pepsidot-draft:' + key) ?? '');
@@ -427,6 +472,20 @@ function App() {
     storage.set('pepsidot-last-session',key);
     setSessionKey(key);
     history.replaceState(null, '', '?' + new URLSearchParams({ session: key }));
+  };
+
+  const resetMain = () => {
+    clearTimeout(scheduledDraft.current?.timer);
+    scheduledDraft.current = undefined;
+    setDraft('');
+    setEvents([]);
+    setMutations({});
+    setTickets({});
+    setTicketId(undefined);
+    setCursor(null);
+    setJump(undefined);
+    setFilter('');
+    setSessionMail(undefined);
   };
 
   const purgeSession = async (key: string) => {
@@ -447,17 +506,7 @@ function App() {
     storage.remove(draftKey);
     if (activeSession.current !== key) return;
     if (key !== 'main') switchSession('main');
-    else {
-      setDraft('');
-      setEvents([]);
-      setMutations({});
-      setTickets({});
-      setTicketId(undefined);
-      setCursor(null);
-      setJump(undefined);
-      setFilter('');
-      setSessionMail(undefined);
-    }
+    else resetMain();
   };
   const followMail = async (id: string, signal?: AbortSignal) => {
     const result = await api('/api/mail/digests/' + id + '/chat', 'POST', undefined, signal);
@@ -523,6 +572,23 @@ function App() {
 
   const toggleTheme = () => setTheme(current => current === 'dark' ? 'light' : 'dark');
   const selectSession = (key: string) => navigate(() => switchSession(key));
+  const openWorkspace = () => { setMenuOpen(false); setWorkspaceOpen(true); };
+  const referenceFile = (path: string) => {
+    const fence = '`'.repeat(Math.max(0, ...Array.from(path.matchAll(/`+/g), match => match[0].length)) + 1);
+    const padding = /^[`\s]|[`\s]$/.test(path) ? ' ' : '';
+    const text = draft + (draft && !/\s$/.test(draft) ? ' ' : '') + fence + padding + path + padding + fence + '  ';
+    if (text.length > composerLimit) {
+      setWorkspaceOpen(false);
+      setNotice('草稿空间不足，无法插入此路径。');
+      return;
+    }
+    setWorkspaceOpen(false);
+    navigate(() => {
+      if (activeSession.current !== sessionKey) return;
+      updateDraft(text);
+      setView({ kind: 'chat' });
+    });
+  };
   const exportMarkdown = async () => {
     const response = await fetch(session + '/transcript?format=md');
     if (!response.ok) throw new Error(`无法导出会话（HTTP ${response.status}）`);
@@ -555,6 +621,8 @@ function App() {
       setView({ kind: 'chat' }); setMenuOpen(false); toggleRail(!rail);
     }) },
     { id: 'export', label: '导出当前会话 Markdown', keywords: 'export download', run: () => void exportMarkdown().catch(report) },
+    { id: 'workspace', label: '工作区文件', keywords: 'workspace files trash', run: openWorkspace },
+    { id: 'shortcuts', label: '键盘快捷键', keywords: 'shortcuts help ?', run: () => setShortcutsOpen(true) },
   ];
   const pendingBySession = new Map<string, number>();
   for (const item of pendingApprovals) {
@@ -569,6 +637,7 @@ function App() {
       : view.kind === 'skills' ? { title: '技能库', subtitle: '查看和管理智能体技能', icon: 'file' }
       : view.kind === 'schedule'
         ? { title: '定时任务', subtitle: '周期任务、补偿策略与本地通知', icon: 'clock' }
+        : view.kind === 'system' ? { title: '系统诊断', subtitle: '网关配置、运行状态与日志', icon: 'shield' }
         : view.kind === 'trace'
           ? { title: 'Trace 与费用', subtitle: '预算额度、模型明细与脱敏回合回放', icon: 'trace' }
           : view.kind === 'profile'
@@ -598,6 +667,7 @@ function App() {
         onSession={selectSession}
         onNew={newSession}
         onView={goTo}
+        onWorkspace={openWorkspace}
         onExportMarkdown={event => { event.preventDefault(); void exportMarkdown().catch(report); }}
         onFilter={value => navigate(() => { setFilter(value); setView({ kind: 'chat' }); })}
       />
@@ -706,8 +776,9 @@ function App() {
             </div>
         </div>
         {view.kind !== 'chat' && <div className="workspace-view" key={view.kind === 'profile' ? view.name : view.kind}>
-          {view.kind === 'apps' && <AppsPanel api={api} revision={mailRevision} onFollow={followMail}
+          {view.kind === 'apps' && <AppsPanel api={api} revision={mailRevision} appsRevision={appsRevision} onFollow={followMail}
             desktop={desktop} onDesktop={() => void toggleDesktop()} />}
+          {view.kind === 'system' && <SystemPanel />}
           {view.kind === 'memory' && <MemoryPanel api={api} />}
           {view.kind === 'skills' && <SkillsPanel onUse={name => {
             updateDraft(`请启用技能 ${name} 并协助处理：${draft ? '\n' + draft : ''}`);
@@ -736,6 +807,8 @@ function App() {
       </main>
 
       {paletteOpen && <CommandPalette commands={commands} close={() => setPaletteOpen(false)} />}
+      {shortcutsOpen && <ShortcutsModal close={() => setShortcutsOpen(false)} />}
+      {workspaceOpen && <WorkspaceDrawer revision={workspaceRevision} close={() => setWorkspaceOpen(false)} onReference={referenceFile} />}
 
       {newSessionMode && <NewSessionDialog
         initialPrivate={newSessionMode === 'private'}

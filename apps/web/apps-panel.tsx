@@ -37,8 +37,8 @@ export function MailDetails({ digest }: { digest: MailDigest }) {
   </>;
 }
 
-export function AppsPanel({ api, revision, onFollow, desktop, onDesktop }: {
-  api:Api; revision:number; onFollow:(id:string, signal?: AbortSignal) => Promise<void>; desktop:boolean; onDesktop:() => void;
+export function AppsPanel({ api, revision, appsRevision, onFollow, desktop, onDesktop }: {
+  api:Api; revision:number; appsRevision:number; onFollow:(id:string, signal?: AbortSignal) => Promise<void>; desktop:boolean; onDesktop:() => void;
 }) {
   const [apps,setApps] = useState<Partial<Record<Kind,AppItem[]>>>({});
   const [digests,setDigests] = useState<MailDigest[]>([]);
@@ -52,46 +52,48 @@ export function AppsPanel({ api, revision, onFollow, desktop, onDesktop }: {
   const [urgency,setUrgency] = useState('');
   const [category,setCategory] = useState('');
   const [valuableOnly, setValuableOnly] = useState(true);
-  const valuableFilter = useRef(true);
   const [keyword, setKeyword] = useState('');
   const lifetime = useLifetime();
-  const inFlight = useRef<{ key: boolean; request: Promise<void>; controller: AbortController } | undefined>(undefined);
-  const refresh = useCallback(() => {
+  const inFlight = useRef<{ mail?: boolean; request: Promise<void>; controller: AbortController } | undefined>(undefined);
+  const refresh = useCallback((includeMail = false) => {
     if (document.hidden || lifetime.current.signal.aborted) return Promise.resolve();
-    const valuableOnly = valuableFilter.current;
-    if (inFlight.current?.key === valuableOnly) return inFlight.current.request;
+    if (inFlight.current && (!includeMail || inFlight.current.mail === valuableOnly)) return inFlight.current.request;
     inFlight.current?.controller.abort();
     const controller = new AbortController();
     const { signal } = controller;
     const request = Promise.all([
       api('/api/apps', 'GET', undefined, signal),
-      api('/api/mail/digests?limit=200&valuableOnly=' + Number(valuableOnly), 'GET', undefined, signal),
+      includeMail ? api<MailDigest[]>('/api/mail/digests?limit=200&valuableOnly=' + Number(valuableOnly), 'GET', undefined, signal) : undefined,
     ]).then(([data, mail]) => {
       if (signal.aborted) return;
       setApps(data);
-      setDigests(mail);
+      if (mail) setDigests(mail);
       setError('');
     }).catch(err => {
       if (!signal.aborted) setError(errorMessage(err));
     }).finally(() => {
       if (inFlight.current?.controller === controller) inFlight.current = undefined;
     });
-    inFlight.current = { key: valuableOnly, request, controller };
+    inFlight.current = { mail: includeMail ? valuableOnly : undefined, request, controller };
     return request;
-  }, [api, lifetime]);
+  }, [api, lifetime, valuableOnly]);
 
+  const lastMailRevision = useRef(revision);
   useEffect(() => {
-    const update = () => void refresh();
+    const update = () => {
+      if (document.hidden) return;
+      const mailChanged = lastMailRevision.current !== revision;
+      lastMailRevision.current = revision;
+      void refresh(tab === 'mail' || mailChanged);
+    };
+    update();
     const timer = setInterval(update, 5000);
     document.addEventListener('visibilitychange', update);
     return () => {
       clearInterval(timer);
       document.removeEventListener('visibilitychange', update);
     };
-  }, [refresh]);
-  useEffect(() => {
-    void refresh();
-  }, [refresh, revision, valuableOnly]);
+  }, [refresh, revision, appsRevision, tab]);
   useEffect(() => () => inFlight.current?.controller.abort(), []);
 
   const check = async (kind: Kind, id: string, action: 'test'|'sync') => {
@@ -192,7 +194,6 @@ export function AppsPanel({ api, revision, onFollow, desktop, onDesktop }: {
           <div className="panel-toolbar apps-filter-bar">
             <label className="check-field">
               <input type="checkbox" checked={valuableOnly} onChange={event => {
-                valuableFilter.current = event.target.checked;
                 setValuableOnly(event.target.checked);
                 setCategory('');
               }} />

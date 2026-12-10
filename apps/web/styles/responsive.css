@@ -215,3 +215,17 @@
   .example-card, .app-card, .rail-item, .outline-link, .memory-list li, .trace-list button { translate: none !important; }
   button:active:not(:disabled) { transform: none; }
 }
+@media (max-width: 560px) {
+  .log-summary {
+    grid-template-columns: auto minmax(0, 1fr);
+    justify-items: start;
+  }
+
+  .log-summary > :last-child {
+    grid-column: 1 / -1;
+  }
+
+  dialog:has(> .dialog-body > .workspace-drawer) {
+    border-radius: 0;
+  }
+}

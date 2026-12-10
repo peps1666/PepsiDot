@@ -10,6 +10,7 @@ export type View =
   | { kind: 'apps' }
   | { kind: 'schedule' }
   | { kind: 'trace' }
+  | { kind: 'system' }
   | { kind: 'profile'; name: ProfileName };
 
 export type Theme = 'light' | 'dark';
@@ -29,13 +30,14 @@ type Props = {
   onSession: (key: string) => void;
   onNew: () => void;
   onView: (view: View) => void;
+  onWorkspace: () => void;
   onFilter: (filter: string) => void;
   onExportMarkdown: (event: MouseEvent<HTMLAnchorElement>) => void;
 };
 
 export function Sidebar({
   theme, view, sessionKey, sessionInfo, recentSessions, filter, workspace, session, unreadMail,
-  onTheme, onCloseMenu, onSession, onNew, onView, onFilter, onExportMarkdown,
+  onTheme, onCloseMenu, onSession, onNew, onView, onWorkspace, onFilter, onExportMarkdown,
 }: Props) {
   return <>
     <div className="sidebar-backdrop" onClick={() => onCloseMenu()} aria-hidden="true" />
@@ -137,6 +139,13 @@ export function Sidebar({
           >
             <Icon name="trace" />
             <span className="nav-item-label">Trace 与费用</span>
+          </button>
+          <button type="button" className={`nav-item${view.kind === 'system' ? ' nav-active' : ''}`}
+            onClick={() => onView({ kind: 'system' })}>
+            <Icon name="shield" /><span className="nav-item-label">系统诊断</span>
+          </button>
+          <button type="button" className="nav-item" aria-haspopup="dialog" onClick={onWorkspace}>
+            <Icon name="folder" /><span className="nav-item-label">工作区文件</span>
           </button>
         </nav>
 
