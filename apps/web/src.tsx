@@ -11,6 +11,7 @@ import { Sidebar, type Theme, type View } from './components/sidebar.js';
 import { Icon, type IconName } from './icons.js';
 import { AppsPanel, MailDetails, type MailDigest } from './apps-panel.js';
 import { MemoryPanel } from './memory-panel.js';
+import { SkillsPanel } from './components/skills-panel.js';
 import { SchedulePanel, TracePanel } from './operations.js';
 import { Approval } from './components/approval.js';
 import { ErrorBoundary } from './components/error-boundary.js';
@@ -25,6 +26,7 @@ const mailSeenKey = 'pepsidot-mail-seen-at';
 const viewCommands = [
   ['已连接应用', 'apps', 'apps mail'], ['记忆宫殿', 'memory', 'memory'],
   ['定时任务', 'schedule', 'schedule jobs cron'], ['Trace 与费用', 'trace', 'trace cost'],
+  ['技能库', 'skills', 'skills'],
 ] as const;
 
 function getInitialTheme(): Theme {
@@ -564,6 +566,7 @@ function App() {
   const headerMeta: { title: string; subtitle: string; icon: IconName; tone?: 'vault' | 'neutral' } =
     view.kind === 'apps' ? { title:'已连接应用', subtitle:'连接状态与邮箱摘要', icon:'folder' } : view.kind === 'memory'
       ? { title: '记忆宫殿', subtitle: '长期事实、偏好与夜间整理回溯', icon: 'memory' }
+      : view.kind === 'skills' ? { title: '技能库', subtitle: '查看和管理智能体技能', icon: 'file' }
       : view.kind === 'schedule'
         ? { title: '定时任务', subtitle: '周期任务、补偿策略与本地通知', icon: 'clock' }
         : view.kind === 'trace'
@@ -706,6 +709,10 @@ function App() {
           {view.kind === 'apps' && <AppsPanel api={api} revision={mailRevision} onFollow={followMail}
             desktop={desktop} onDesktop={() => void toggleDesktop()} />}
           {view.kind === 'memory' && <MemoryPanel api={api} />}
+          {view.kind === 'skills' && <SkillsPanel onUse={name => {
+            updateDraft(`请启用技能 ${name} 并协助处理：${draft ? '\n' + draft : ''}`);
+            goTo({ kind: 'chat' });
+          }} />}
           {view.kind === 'schedule' && <SchedulePanel api={api} onSession={selectSession}
             onHeartbeat={() => goTo({ kind: 'profile', name: 'HEARTBEAT.md' })}
             onTrace={id => { setTraceTurn(id); setView({ kind: 'trace' }); }} />}

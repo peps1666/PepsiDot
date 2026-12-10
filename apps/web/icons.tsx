@@ -3,6 +3,7 @@ const paths = {
   panelRight: <><rect x="3" y="5" width="18" height="14" rx="2.5" /><path d="M15 5v14" /></>,
   mail: <><rect x="3" y="5" width="18" height="14" rx="2.5" /><path d="m4 7 8 6 8-6" /></>,
   plus: <path d="M12 5v14M5 12h14" />,
+  paperclip: <path d="m20 11-8.5 8.5a4.2 4.2 0 0 1-6-6L15 4a2.8 2.8 0 0 1 4 4l-9 9a1.4 1.4 0 0 1-2-2l8-8" />,
   chevron: <path d="m6 9 6 6 6-6" />,
   chevronRight: <path d="m9 6 6 6-6 6" />,
   arrow: <path d="M5 12h14m-6-6 6 6-6 6" />,

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from 'react';
 import type { MemoryDraft, MemoryKind, MemoryRecord } from '../../packages/shared/protocol.js';
 import { Icon } from './icons.js';
 import { useLifetime } from './hooks/use-lifetime.js';
-import { errorMessage, type Api } from './lib/api.js';
+import { ApiError, errorMessage, type Api } from './lib/api.js';
 import { optionalApi } from './lib/optional-api.js';
 
 const empty: MemoryDraft = { content: '', kind: 'fact', importance: 0.5, privacy_level: 'STANDARD' };
@@ -28,7 +28,14 @@ type Run = {
   archived: number;
   created: number;
 };
-type MemoryStats = { archived: number; superseded: number; vectorized: number; pendingVector: number; embeddingModel: string | null };
+type MemoryStats = {
+  active: number;
+  archived: number;
+  superseded: number;
+  vectorized: number;
+  pendingVector: number;
+  embeddingModel: string | null;
+};
 const privacy = { PUBLIC: '公开', STANDARD: '标准', SENSITIVE: '敏感', STRICT_LOCAL: '仅本地' };
 
 export function MemoryPanel({ api }: { api: Api }) {
@@ -49,6 +56,8 @@ export function MemoryPanel({ api }: { api: Api }) {
   const [listError, setListError] = useState('');
   const [saving, setSaving] = useState(false);
   const saveLock = useRef(false);
+  const [consolidating, setConsolidating] = useState(false);
+  const [consolidationStatus, setConsolidationStatus] = useState('');
   useEffect(() => {
     const controller = new AbortController();
     const { signal } = controller;
@@ -106,6 +115,26 @@ export function MemoryPanel({ api }: { api: Api }) {
 
   const restore = (id: string) => change(runRoute + '/' + id + '/restore', 'POST');
 
+  const consolidate = async () => {
+    if (consolidating) return;
+    const { signal } = lifetime.current;
+    setConsolidating(true);
+    setConsolidationStatus('');
+    try {
+      const { runs: completed } = await optionalApi<{ runs: Run[] }>(runRoute + '/run', 'POST', undefined, signal);
+      if (signal.aborted) return;
+      setRevision(value => value + 1);
+      setConsolidationStatus(completed.length ? '整理已结束，请查看整理记录。' : '整理已结束，暂无新的整理记录。');
+    } catch (err) {
+      if (signal.aborted) return;
+      const status = err instanceof ApiError ? err.status : undefined;
+      setConsolidationStatus(status === 409 ? '记忆正在整理，请稍后再试。'
+        : status === 404 ? '当前网关尚未提供手动整理功能。' : `整理失败：${errorMessage(err)}`);
+    } finally {
+      if (!signal.aborted) setConsolidating(false);
+    }
+  };
+
   const save = async (event: FormEvent) => {
     event.preventDefault();
     if (!draft || saveLock.current) return;
@@ -141,16 +170,20 @@ export function MemoryPanel({ api }: { api: Api }) {
       <section className="page-inner memory-panel">
         <div className="page-banner">
           <p>检索、编辑和管理长期记忆，支持按隐私等级隔离存储与夜间整理回溯。</p>
-          <span className="pill neutral">共 {activeEntries.length} 条活跃记忆</span>
+          <button type="button" disabled={consolidating} onClick={() => void consolidate()}>
+            <Icon name="clock" />{consolidating ? '整理中…' : '立即整理记忆'}
+          </button>
         </div>
+        {consolidationStatus && <p className="muted" role="status">{consolidationStatus}</p>}
 
         <div className="memory-stats" aria-label="记忆统计">
+          <span>共 {stats?.active ?? entries.filter(entry => entry.status === 'active').length} 条活跃记忆</span>
           <span>已替代 {stats?.superseded ?? superseded.length}</span>
           <span>已归档 {stats?.archived ?? entries.filter(entry => entry.status === 'archived').length}</span>
           {stats && <>
-            <span>已向量化 {stats.vectorized}</span>
+            <span>已向量化 {stats.vectorized} / {stats.active}</span>
             <span>待向量化 {stats.pendingVector}</span>
-            {stats.embeddingModel && <span>{stats.embeddingModel}</span>}
+            <span>{stats.embeddingModel ?? '仅词法检索'}</span>
           </>}
         </div>
 
@@ -324,7 +357,7 @@ export function MemoryPanel({ api }: { api: Api }) {
           <summary>
             <Icon name="clock" />
             <span>夜间整理记录</span>
-            <span className="pill neutral">{runs.length}</span>
+            <span className="pill neutral" aria-hidden="true">{runs.length}</span>
             <span className="disclosure">
               <Icon name="chevron" />
             </span>

@@ -579,6 +579,7 @@ pre.diff {
 }
 
 .composer {
+  position: relative;
   padding: 0.72rem 0.85rem 0.65rem;
   border: 1px solid var(--border-default);
   border-radius: var(--radius-lg);
@@ -617,6 +618,48 @@ pre.diff {
 }
 
 .composer textarea::placeholder { color: var(--ink-muted); }
+
+.composer[data-file-drop="true"] {
+  outline: 2px dashed var(--accent);
+  outline-offset: 3px;
+}
+
+.workspace-picker {
+  position: absolute;
+  z-index: 2;
+  inset-inline: 0;
+  bottom: calc(100% + 0.45rem);
+  padding: 0.3rem;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-md);
+}
+
+.workspace-picker ul {
+  max-height: min(18rem, 38dvh);
+  overflow-y: auto;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.workspace-picker [role="option"] {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.45rem 0.55rem;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.workspace-picker svg { flex: none; }
+.workspace-picker [role="option"]:hover { background: var(--bg-surface-hover); }
+.workspace-picker [aria-selected="true"] { background: var(--bg-surface-active); }
+.workspace-picker p { margin: 0; padding: 0.4rem 0.55rem; color: var(--ink-secondary); font-size: 0.8rem; }
+.composer .workspace-attach { flex: none; }
+.workspace-upload-status { margin: 0.3rem 0.2rem; font-size: 0.78rem; overflow-wrap: anywhere; }
 
 .composer-actions {
   display: flex;
