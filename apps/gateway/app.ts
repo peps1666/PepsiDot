@@ -14,13 +14,14 @@ import type { Store } from '../../packages/memory/store.js';
 import type { Vaults } from '../../packages/memory/vaults.js';
 import type { BudgetLedger } from '../../packages/router/budget.js';
 import { profileNames, type Config } from '../../packages/shared/config.js';
-import { version, type BackgroundTurn, type Event, type Ticket } from '../../packages/shared/protocol.js';
+import type { BackgroundTurn, Event, Ticket } from '../../packages/shared/protocol.js';
 import type { ApprovalHub } from '../../packages/tools/approval.js';
 import type { Skills } from '../../packages/tools/skills.js';
 import { atomicWrite, type Workspace, type WorkspaceMutationJournal } from '../../packages/tools/workspace.js';
 import type { SessionLane } from './lane.js';
 import { HttpError, readJson } from './http-error.js';
 import { registerApps } from './connected-apps.js';
+import { registerDiagnostics } from './diagnostics-routes.js';
 import { registerSessions } from './sessions.js';
 import { registerSchedule } from './schedule-routes.js';
 import { registerSkills } from './skills-routes.js';
@@ -31,7 +32,22 @@ import { inboxPath, registerWorkspace } from './workspace-routes.js';
 
 const assetRoot = fileURLToPath(new URL('../../../apps/web/dist', import.meta.url));
 
+export type Broadcast = (frame: {
+  topic: 'sessions' | 'approvals' | 'schedule' | 'memories' | 'skills' | 'profiles' | 'workspace';
+  session?: string;
+  action?: 'create' | 'update' | 'delete' | 'purged' | 'done' | 'approval' | 'upsert' | 'pause' | 'resume' | 'run' | 'save' | 'restore' | 'upload' | 'undo';
+}) => void;
+
+function readProfile(path: string) {
+  try { return readFileSync(path, 'utf8'); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return '';
+    throw error;
+  }
+}
+
 export type AppDependencies<State extends object> = {
+  broadcast: Broadcast;
   approval: ApprovalHub;
   publishTicket: (ticket: Ticket) => void;
   publish: (session: string, event: Event) => void;
@@ -51,7 +67,6 @@ export type AppDependencies<State extends object> = {
   memories: Memories;
   skills: Skills;
   journal: WorkspaceMutationJournal;
-  profile: (name: typeof profileNames[number]) => string;
   home: string;
   workspace: Workspace;
   config: Config;
@@ -59,8 +74,8 @@ export type AppDependencies<State extends object> = {
 };
 
 export function createApp<State extends object>({
-  approval, publishTicket, publish, registry, vaults, scheduler, ledger, store, state, lane, clients, enqueue,
-  consolidate, offlineSignal, extractor, memories, skills, journal, profile, home, workspace, config, options,
+  approval, publishTicket, publish, broadcast, registry, vaults, scheduler, ledger, store, state, lane, clients, enqueue,
+  consolidate, offlineSignal, extractor, memories, skills, journal, home, workspace, config, options,
 }: AppDependencies<State>) {
   const app = new Hono();
   app.use('*', async (c, next) => {
@@ -97,11 +112,11 @@ export function createApp<State extends object>({
     return c.json({ error: '服务器内部错误' }, 500);
   });
 
-  app.get('/api/health', c => c.json({ service: 'PepsiDot', pid:process.pid, version, workspace: workspace.root }));
-  registerApps(app, registry, vaults);
+  registerDiagnostics(app, config, home, workspace.root);
+  registerApps(app, registry, vaults, broadcast);
   registerSchedule(app, scheduler);
-  registerSkills(app, skills);
-  registerWorkspace(app, workspace);
+  registerSkills(app, skills, broadcast);
+  registerWorkspace(app, workspace, home, store, broadcast);
   app.get('/api/budget', c => c.json(ledger.report()));
   app.get('/api/traces', c => c.json(store.db.prepare(`SELECT turn_id,session,privacy,slot,total_usd,duration_ms,created_at
     FROM turn_traces ORDER BY created_at DESC LIMIT 500`).all()));
@@ -114,7 +129,7 @@ export function createApp<State extends object>({
     return c.json({ ...summary, prompts: JSON.parse(prompt_snapshot_json), steps: JSON.parse(tool_steps_json),
       memories: JSON.parse(recalled_memory_ids_json) });
   });
-  registerSessions(app, { store, state, lane, clients, enqueue });
+  registerSessions(app, { store, state, lane, clients, enqueue, broadcast });
   app.get('/api/approvals/pending', c => {
     const tickets = store.db.prepare<[number], {
       id: string; turn: string; session: string; pendingCount: number; expiresAt: number;
@@ -148,11 +163,15 @@ export function createApp<State extends object>({
   app.post('/api/consolidation/run', async c => {
     if (consolidate.running) throw new HttpError(409, '记忆整理正在进行中');
     await consolidate.run(AbortSignal.any([offlineSignal, AbortSignal.timeout(5 * 60_000)]));
+    broadcast({ topic: 'memories', action: 'run' });
     return c.json({ runs: consolidate.list() });
   });
   app.post('/api/consolidation/:id/restore', c => {
     const restored = consolidate.restore(uuid.parse(c.req.param('id')));
-    if (restored) extractor?.wake();
+    if (restored) {
+      extractor?.wake();
+      broadcast({ topic: 'memories', action: 'restore' });
+    }
     return c.json({ restored },restored ? 200 : 409);
   });
   app.get('/api/memories', c => c.json(memories.list(queryText.parse(c.req.query('q')))));
@@ -160,6 +179,7 @@ export function createApp<State extends object>({
   app.post('/api/memories', async c => {
     const memory = memories.save(memoryDraft.parse(await readJson(c.req)));
     extractor?.wake();
+    broadcast({ topic: 'memories', action: 'save' });
     return c.json(memory, 201);
   });
   app.put('/api/memories/:id', async c => {
@@ -168,12 +188,14 @@ export function createApp<State extends object>({
     if (!memories.get(id)) throw new HttpError(404, '记忆不存在');
     const memory = memories.save(draft, { id });
     extractor?.wake();
+    broadcast({ topic: 'memories', action: 'update' });
     return c.json(memory);
   });
   app.delete('/api/memories/:id', c => {
     const id = uuid.parse(c.req.param('id'));
     if (!memories.get(id)) throw new HttpError(404, '记忆不存在');
     memories.archive(id);
+    broadcast({ topic: 'memories', action: 'delete' });
     return c.json({ archived: true });
   });
   app.post('/api/mutations/:id/undo', c => {
@@ -181,25 +203,33 @@ export function createApp<State extends object>({
     const mutation = store.mutation(id);
     if (!mutation) throw new HttpError(404, '改动不存在');
     if (mutation.status !== 'applied') throw new HttpError(409, '该改动无法撤销');
-    const result = journal.undo(id);
+    let result;
+    try { result = journal.undo(id); }
+    catch (error) {
+      if (error instanceof Error && error.message === '该改动无法撤销') throw new HttpError(409, error.message);
+      throw error;
+    }
     if ('conflict' in result) return c.json(result, 409);
     const owner = store.db.prepare<[string], { turn: string; session: string }>(`SELECT m.turn, t.session
       FROM workspace_mutations m JOIN turns t ON t.id=m.turn WHERE m.id=?`).get(id);
     if (owner) publish(owner.session, { type: 'mutation', turn: owner.turn, mutation: result.mutation });
+    broadcast({ topic: 'workspace', action: 'undo' });
     return c.json(result);
   });
   const heartbeatFile = join(home, 'HEARTBEAT.md');
-  app.get('/api/heartbeat', c => c.json({ name: 'HEARTBEAT.md', text: readFileSync(heartbeatFile, 'utf8') }));
+  app.get('/api/heartbeat', c => c.json({ name: 'HEARTBEAT.md', text: readProfile(heartbeatFile) }));
   app.put('/api/heartbeat', async c => {
     const { text } = profileText.parse(await readJson(c.req));
     atomicWrite(heartbeatFile, text);
+    broadcast({ topic: 'profiles', action: 'update' });
     return c.json({ saved: true });
   });
-  app.get('/api/profiles', c => c.json(Object.fromEntries(profileNames.map(name => [name, profile(name)]))));
+  app.get('/api/profiles', c => c.json(Object.fromEntries(profileNames.map(name => [name, readProfile(join(home, name))]))));
   app.put('/api/profiles/:name', async c => {
     const name = z.enum(profileNames).parse(c.req.param('name'));
     const { text } = profileText.parse(await readJson(c.req));
     atomicWrite(join(home, name), text);
+    broadcast({ topic: 'profiles', action: 'update' });
     return c.json({ saved: true });
   });
   const webRoot = resolve(options.assetRoot ?? assetRoot);

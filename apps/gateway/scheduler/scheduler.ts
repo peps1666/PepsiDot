@@ -51,6 +51,7 @@ type Options = {
   run: (session: string, prompt: string, policy: BackgroundTurn) => Promise<JobResult>;
   heartbeatText: () => string;
   consolidate?: () => Promise<void>;
+  changed?: (action: 'upsert' | 'pause' | 'resume' | 'run' | 'delete') => void;
 };
 const heartbeatResult = z.object({ notify: z.boolean(), urgency: z.enum(['normal','urgent']),
   alert_key: z.string().optional(), summary: z.string() });
@@ -94,12 +95,12 @@ export class Scheduler {
 
   constructor(private store: Store, private config: Config, private options: Options) {
     this.now = options.now ?? Date.now;
-    store.db.transaction(() => {
+    store.transaction(() => {
       if (!store.db.prepare<[], { name: string }>('PRAGMA table_info(outbound_outbox)').all()
         .some(column => column.name === 'next_attempt_at')) {
         store.db.exec('ALTER TABLE outbound_outbox ADD COLUMN next_attempt_at INTEGER NOT NULL DEFAULT 0');
       }
-    })();
+    });
   }
 
   list() {
@@ -113,7 +114,7 @@ export class Scheduler {
     if (input.allow_l2_approval && !confirmL2) throw new HttpError(400, '开启 L2 手机审批需要用户确认');
     const id = input.id ?? randomUUID();
     if (id === consolidation) throw new HttpError(409, '夜间记忆整理为内置任务');
-    return this.store.db.transaction(() => {
+    const job = this.store.transaction(() => {
       const existing = this.store.db.prepare<[string], Job>('SELECT * FROM scheduled_jobs WHERE id=?').get(id);
       if (existing?.kind === 'heartbeat') throw new HttpError(409, '心跳通过 config.yaml 配置');
       if (existing && this.store.db.prepare("SELECT 1 FROM job_runs WHERE job_id=? AND outcome='running'").get(id)) {
@@ -149,12 +150,16 @@ export class Scheduler {
         input.target_channel,input.permission_ceiling,Number(input.allow_l2_approval),input.urgency,input.misfire_policy,
         input.catchup_window_sec,Number(input.requires_network),next);
       return this.store.db.prepare<[string], Job>('SELECT * FROM scheduled_jobs WHERE id=?').get(id)!;
-    })();
+    });
+    this.options.changed?.('upsert');
+    return job;
   }
 
   pause(id: string) {
     if (id === consolidation) return false;
-    return this.store.db.prepare("UPDATE scheduled_jobs SET status='paused' WHERE id=? AND kind<>'heartbeat' AND status<>'completed'").run(id).changes > 0;
+    const paused = this.store.db.prepare("UPDATE scheduled_jobs SET status='paused' WHERE id=? AND kind<>'heartbeat' AND status<>'completed'").run(id).changes > 0;
+    if (paused) this.options.changed?.('pause');
+    return paused;
   }
 
   resume(id: string) {
@@ -168,6 +173,7 @@ export class Scheduler {
     if (next === null) return false;
     this.store.db.prepare("UPDATE scheduled_jobs SET status='active',next_run_at=?,next_retry_at=NULL,retry_count=0 WHERE id=?")
       .run(+next, id);
+    this.options.changed?.('resume');
     return true;
   }
 
@@ -196,22 +202,26 @@ export class Scheduler {
     }
     const runId = randomUUID();
     const now = this.now();
-    db.transaction(() => {
+    this.store.transaction(() => {
+      job = available();
       db.prepare("INSERT INTO job_runs(id,job_id,scheduled_at,started_at,is_catchup,outcome) VALUES (?,?,?,?,0,'running')")
         .run(runId, id, now, now);
       db.prepare('UPDATE scheduled_jobs SET last_run_at=? WHERE id=?').run(now, id);
-    })();
+    });
+    this.options.changed?.('run');
     this.track(this.runJob(job, runId, now, false, 0, now));
     return runId;
   }
 
   delete(id: string) {
     if (id === consolidation) return false;
-    return this.store.db.transaction(() => {
+    const removed = this.store.transaction(() => {
       if (this.store.db.prepare("SELECT 1 FROM job_runs WHERE job_id=? AND outcome='running'").get(id)) throw new HttpError(409, '任务正在执行');
       this.store.db.prepare("DELETE FROM job_runs WHERE job_id IN (SELECT id FROM scheduled_jobs WHERE id=? AND kind<>'heartbeat')").run(id);
       return this.store.db.prepare("DELETE FROM scheduled_jobs WHERE id=? AND kind<>'heartbeat'").run(id).changes > 0;
-    })();
+    });
+    if (removed) this.options.changed?.('delete');
+    return removed;
   }
 
   start() {
@@ -283,9 +293,9 @@ export class Scheduler {
       'SELECT id FROM outbound_outbox WHERE expires_at<=?',
     ).all(now);
     const prune = this.store.db.prepare('DELETE FROM outbound_outbox WHERE id=?');
-    this.store.db.transaction(() => {
+    this.store.transaction(() => {
       for (const row of expired) if (!this.sending.has(row.id)) prune.run(row.id);
-    })();
+    });
     const findDue = this.store.db.prepare<[number], Job>(`SELECT * FROM scheduled_jobs WHERE status IN ('active','waiting_network')
        AND next_run_at<=? AND id NOT IN (SELECT job_id FROM job_runs WHERE outcome='running') ORDER BY next_run_at`);
     const due = findDue.all(now);
@@ -349,13 +359,14 @@ export class Scheduler {
     }
     if (!expired && job.status === 'waiting_network' && !recovered && job.next_retry_at !== null && job.next_retry_at > now) return;
     const id = randomUUID();
-    db.transaction(() => {
+    this.store.transaction(() => {
       db.prepare(`UPDATE scheduled_jobs SET next_run_at=?,last_run_at=?,status=?,next_retry_at=NULL,retry_count=0 WHERE id=?`)
         .run(next, now, job.kind === 'once' || next === scheduled ? 'completed' : 'active', job.id);
       db.prepare(`INSERT INTO job_runs(id,job_id,scheduled_at,started_at,finished_at,is_catchup,missed_runs,outcome)
         VALUES (?,?,?,?,?,?,?,?)`).run(id,job.id,scheduled,now,expired ? now : null,Number(catchup),missed + Number(catchup),'running');
       if (expired) db.prepare("UPDATE job_runs SET outcome='skipped_expired' WHERE id=?").run(id);
-    })();
+    });
+    this.options.changed?.('run');
     if (expired) return;
     this.track(this.runJob(job, id, scheduled, catchup, missed + Number(catchup), now));
   }
@@ -405,6 +416,7 @@ export class Scheduler {
     finally {
       db.prepare('UPDATE job_runs SET turn_id=?,finished_at=?,notified=?,outcome=? WHERE id=?')
         .run(turn ?? null, this.now(), Number(notified), outcome, id);
+      this.options.changed?.('run');
     }
   }
 
@@ -451,7 +463,7 @@ export class Scheduler {
     const dnd = this.inDnd(now) && notice.urgency !== 'urgent';
     const insert = this.store.db.prepare(`INSERT INTO outbound_outbox(id,target_channel,defer_reason,urgency,
       payload_json,created_at,expires_at,status) VALUES (?,?,?,?,?,?,?,'pending')`);
-    const rows = this.store.db.transaction(() => {
+    const rows = this.store.transaction(() => {
       const queued = destinations.map(destination => {
         const id = randomUUID();
         insert.run(id,destination,dnd ? 'dnd' : 'offline',notice.urgency,JSON.stringify(notice),now,now + retention);
@@ -459,7 +471,7 @@ export class Scheduler {
       });
       commit?.();
       return queued;
-    })();
+    });
     if (dnd) return;
     for (const { id } of rows) this.sending.add(id);
     const online = destinations.some(destination => destination !== 'web')
@@ -493,7 +505,7 @@ export class Scheduler {
         merged.map(row => '- ' + (JSON.parse(row.payload_json) as Notice).text).join('\n') };
       await this.options.send(destination, notice);
       const db = this.store.db;
-      db.transaction(() => {
+      this.store.transaction(() => {
         const update = db.prepare('UPDATE outbound_outbox SET status=? WHERE id=?');
         for (const id of ids) update.run(status, id);
         for (const row of merged) update.run('merged', row.id);
@@ -507,7 +519,7 @@ export class Scheduler {
             db.prepare('UPDATE outbound_outbox SET payload_json=? WHERE id=?').run(JSON.stringify(notice),ids[0]);
           }
         }
-      })();
+      });
     } catch (error) {
       console.error('PepsiDot 通知发送失败', destination, error);
       const update = this.store.db.prepare(`UPDATE outbound_outbox SET retry_count=retry_count+1,

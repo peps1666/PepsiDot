@@ -36,7 +36,7 @@ import { builtins, define } from '../../packages/tools/tools.js';
 import { Skills } from '../../packages/tools/skills.js';
 import type { readWebPage } from '../../packages/tools/web.js';
 import { Workspace, WorkspaceMutationJournal } from '../../packages/tools/workspace.js';
-import { createApp } from './app.js';
+import { createApp, type Broadcast } from './app.js';
 import { attachWebSockets, liveData, sendSocket } from './ws.js';
 import { SessionLane } from './lane.js';
 import { Scheduler, jobInput } from './scheduler/scheduler.js';
@@ -95,12 +95,24 @@ function assemble(
     approval, mcp, () => profileNames.map(profile), memories, skills);
   const lane = new SessionLane();
   const clients = new Map<WebSocket, string>();
+  const broadcast: Broadcast = ({ topic, session, action }) => {
+    const data = JSON.stringify({ type: 'sync', topic, session, action });
+    for (const socket of clients.keys()) sendSocket(socket, data);
+  };
+  const saveMemory = tools.memory_store.run;
+  tools.memory_store.run = async (input, meta) => {
+    const result = await saveMemory(input, meta);
+    broadcast({ topic: 'memories', action: 'save' });
+    return result;
+  };
   let publishApproval: ((ticket: Ticket) => void) | undefined;
   const publish = (session: string, event: Event) => {
     if (event.type === 'approval') publishApproval?.(event.ticket);
     if (event.type === 'done') extractor?.wake();
     const data = liveData(event);
     for (const [socket, key] of clients) if (key === session) sendSocket(socket, data);
+    if (event.type === 'approval') broadcast({ topic: 'approvals', session, action: 'approval' });
+    if (event.type === 'done') broadcast({ topic: 'sessions', session, action: 'done' });
   };
   const publishTicket = (ticket: Ticket) => {
     const turn = store.db.prepare<[string], { session: string }>('SELECT session FROM turns WHERE id = ?').get(ticket.turn);
@@ -129,11 +141,19 @@ function assemble(
   publishApproval = ticket => channels.approval(ticket);
   const scheduler = new Scheduler(store, config, {
     now: options.now,
-    consolidate: () => consolidate.run(AbortSignal.any([offline.signal,AbortSignal.timeout(5*60_000)])),
+    consolidate: async () => {
+      await consolidate.run(AbortSignal.any([offline.signal, AbortSignal.timeout(5 * 60_000)]));
+      broadcast({ topic: 'memories', action: 'run' });
+    },
+    changed: action => broadcast({ topic: 'schedule', action }),
     online: options.online ?? (async () => {
       const host = config.channels.telegram ? 'https://api.telegram.org' :
         config.channels.feishu ? 'https://open.feishu.cn' : 'https://www.cloudflare.com/cdn-cgi/trace';
-      try { await fetch(host, { method: 'HEAD', redirect: 'manual', signal: AbortSignal.timeout(3500) }); return true; }
+      try {
+        const response = await fetch(host, { method: 'HEAD', redirect: 'manual', signal: AbortSignal.timeout(3500) });
+        await response.body?.cancel();
+        return true;
+      }
       catch { return false; }
     }),
     targets: target => [...channels.targets(target)],
@@ -215,8 +235,8 @@ function assemble(
     };
   };
   const app = createApp({
-    approval, publishTicket, publish, registry, vaults, scheduler, ledger, store, state, lane, clients, enqueue,
-    consolidate, offlineSignal: offline.signal, extractor, memories, skills, journal, profile, home, workspace, config, options,
+    approval, publishTicket, publish, broadcast, registry, vaults, scheduler, ledger, store, state, lane, clients, enqueue,
+    consolidate, offlineSignal: offline.signal, extractor, memories, skills, journal, home, workspace, config, options,
   });
   return { app, state, lane, clients, store, home, memories, approval, scheduler, ledger, vaults, consolidate, registry,
     startServices: () => { channels.start(); extractor?.start(); vaults.start(); scheduler.start(); registry.start(); },

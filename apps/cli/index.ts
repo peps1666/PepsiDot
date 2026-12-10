@@ -175,15 +175,15 @@ async function worker(home?: string, startup = false) {
 }
 
 async function supervisedStart() {
-  let stopped = false;
+  const stopping = new AbortController();
   let child: ReturnType<typeof fork> | undefined;
   let escalation: ReturnType<typeof setTimeout> | undefined;
   const stop = () => {
-    if (stopped) {
+    if (stopping.signal.aborted) {
       child?.kill('SIGKILL');
       return;
     }
-    stopped = true;
+    stopping.abort();
     if (child?.connected) child.send('stop', () => {});
     if (child) escalation = setTimeout(() => child?.kill('SIGKILL'), 8000);
   };
@@ -191,14 +191,14 @@ async function supervisedStart() {
   process.on('SIGTERM', stop);
   let failures = 0;
   try {
-    while (!stopped) {
+    while (!stopping.signal.aborted) {
       const launch = Date.now();
       let ready = false;
       child = fork(entry, ['gateway-worker'], { windowsHide: true });
       child.on('message', message => { if (message === 'ready') ready = true; });
       const [code] = await once(child, 'exit') as [number | null, NodeJS.Signals | null];
       child = undefined;
-      if (stopped || code === 0) break;
+      if (stopping.signal.aborted || code === 0) break;
       if (!ready) {
         process.exitCode = code ?? 1;
         break;
@@ -206,7 +206,8 @@ async function supervisedStart() {
       failures = Date.now() - launch >= 60_000 ? 1 : failures + 1;
       if (failures > 5) throw new Error('网关多次退出，已停止自动重启');
       console.error('网关异常退出，正在恢复');
-      await delay(250 * 2 ** (failures - 1));
+      try { await delay(250 * 2 ** (failures - 1), undefined, { signal: stopping.signal }); }
+      catch (error) { if (!stopping.signal.aborted) throw error; }
     }
   } finally {
     clearTimeout(escalation);

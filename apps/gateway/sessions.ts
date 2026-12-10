@@ -66,8 +66,8 @@ function markdownTranscript(title: string, rows: ReturnType<Store['transcript']>
 }
 
 export function registerSessions<State extends object>(app: Hono, {
-  store, state, lane, clients, enqueue,
-}: Pick<AppDependencies<State>, 'store' | 'state' | 'lane' | 'clients' | 'enqueue'>) {
+  store, state, lane, clients, enqueue, broadcast,
+}: Pick<AppDependencies<State>, 'store' | 'state' | 'lane' | 'clients' | 'enqueue' | 'broadcast'>) {
   store.sessions.create('main');
   app.get('/api/sessions', c => c.json(store.sessions.list(
     z.enum(['user','system','all']).default('user').parse(c.req.query('kind')),
@@ -79,7 +79,9 @@ export function registerSessions<State extends object>(app: Hono, {
     }).parse(await readJson(c.req));
     const id = named ?? 'chat-' + randomUUID().slice(0, 12);
     if (store.sessions.get(id)) return c.json({ error: '会话已存在' }, 409);
-    return c.json(store.sessions.create(id, title, privateSession(id) ? 'STRICT_LOCAL' : privacy_mode), 201);
+    const session = store.sessions.create(id, title, privateSession(id) ? 'STRICT_LOCAL' : privacy_mode);
+    broadcast({ topic: 'sessions', session: id, action: 'create' });
+    return c.json(session, 201);
   });
   app.patch('/api/sessions/:session', async c => {
     const id = sessionName.parse(c.req.param('session'));
@@ -90,20 +92,23 @@ export function registerSessions<State extends object>(app: Hono, {
     const updated = store.sessions.patch(id, { ...patch,
       pinned: patch.pinned === undefined ? undefined : Number(patch.pinned),
       archived: patch.archived === undefined ? undefined : Number(patch.archived) });
+    if (updated) broadcast({ topic: 'sessions', session: id, action: 'update' });
     return updated ? c.json(updated) : c.json({ error: '会话不存在' }, 404);
   });
   app.delete('/api/sessions/:session', c => {
     const id = sessionName.parse(c.req.param('session'));
     if (!store.sessions.get(id)) return c.json({ error: '会话不存在' }, 404);
-    if (c.req.query('purge') === '1') {
+    const purge = c.req.query('purge') === '1';
+    if (purge) {
       if (lane.busy(id)) return c.json({ error: '请等待当前会话完成' }, 409);
       store.sessions.purge(id);
       if (id === 'main') store.sessions.create(id);
-      for (const [socket,session] of clients) if (session === id) socket.close();
     } else {
       if (id === 'main') return c.json({ error: '主会话无法归档' }, 409);
       store.sessions.patch(id, { archived: 1 });
     }
+    broadcast({ topic: 'sessions', session: id, action: purge ? 'purged' : 'delete' });
+    if (purge) for (const [socket, session] of clients) if (session === id) socket.close();
     return c.json({ deleted: true });
   });
   app.get('/api/sessions/:session/history', c => {

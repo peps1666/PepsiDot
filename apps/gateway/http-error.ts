@@ -1,7 +1,7 @@
 import type { HonoRequest } from 'hono';
 
 export class HttpError extends Error {
-  constructor(readonly status: 400 | 404 | 409 | 429 | 503, message: string) {
+  constructor(readonly status: 400 | 403 | 404 | 409 | 413 | 429 | 503, message: string) {
     super(message);
   }
 }

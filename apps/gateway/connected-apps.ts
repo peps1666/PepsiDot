@@ -2,9 +2,10 @@ import type { Hono } from 'hono';
 import { z } from 'zod';
 import type { ConnectorRegistry } from '../../packages/connectors/registry.js';
 import type { Vaults } from '../../packages/memory/vaults.js';
+import type { Broadcast } from './app.js';
 import { uuid } from './validation.js';
 
-export function registerApps(app: Hono, registry: ConnectorRegistry, vaults: Vaults) {
+export function registerApps(app: Hono, registry: ConnectorRegistry, vaults: Vaults, broadcast: Broadcast) {
   app.get('/api/apps', c => c.json(registry.list()));
   app.post('/api/apps/vaults/sync', async c => {
     await vaults.refresh();
@@ -28,6 +29,7 @@ export function registerApps(app: Hono, registry: ConnectorRegistry, vaults: Vau
   });
   app.post('/api/mail/digests/:id/chat', c => {
     const session = registry.followUp(uuid.parse(c.req.param('id')));
+    if (session) broadcast({ topic: 'sessions', session, action: 'create' });
     return session ? c.json({ session }) : c.json({ error:'邮件摘要不存在' },404);
   });
 }

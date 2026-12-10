@@ -16,7 +16,7 @@ import { atomicWrite } from '../../packages/tools/workspace.js';
 import type { ConnectorRegistry } from '../../packages/connectors/registry.js';
 import type { BudgetLedger } from '../../packages/router/budget.js';
 import type { Scheduler } from '../gateway/scheduler/scheduler.js';
-import { gatewayLogArchives, gatewayLogPath, type LogEntry, type LogLevel } from '../gateway/logger.js';
+import { readGatewayLogs, type LogLevel } from '../gateway/logger.js';
 
 export async function init() {
   const { home,workspace,config } = loadConfig();
@@ -67,6 +67,7 @@ async function gatewayJson<T>(port: number, path: string): Promise<T | undefined
   try {
     const response = await fetch(`http://127.0.0.1:${port}${path}`, { redirect: 'error', signal: AbortSignal.timeout(1500) });
     if (response.ok) return await response.json() as T;
+    await response.body?.cancel();
   } catch { /* Gateway may be stopped. */ }
 }
 
@@ -93,7 +94,7 @@ export async function status(port: number, workspace: string, daemon: { register
   if (json) return console.log(JSON.stringify(report));
   console.log(running ? `PepsiDot ${running.version} · PID ${running.pid} · 端口 ${port}` : `网关离线 · 端口 ${port}`);
   console.log(`工作区 ${report.gateway.workspace}\n守护进程${daemon.registered ? '已注册' : '未注册'}`);
-  if (budget) console.log(`预算（美元） 今日 ${budget.day.spent} / ${budget.day.cap} · 本月 ${budget.monthly.spent} / ${budget.monthly.cap}`);
+  if (budget) console.log(`预算（美元） 今日 ${budget.day.spent} / ${budget.day.cap ?? '不限'} · 本月 ${budget.monthly.spent} / ${budget.monthly.cap ?? '不限'}`);
   if (activeCount !== null) console.log(`已启用的定时任务 ${activeCount}`);
   if (approvals) console.log(`待处理的审批单 ${approvals.count}`);
   if (apps) {
@@ -104,26 +105,7 @@ export async function status(port: number, workspace: string, daemon: { register
 }
 
 export async function logs(home: string, lines: number, level: LogLevel | undefined, json: boolean) {
-  const path = gatewayLogPath(home);
-  const entries: LogEntry[] = [];
-  for (let archive = 0; archive <= gatewayLogArchives && entries.length < lines; archive++) {
-    let contents: string;
-    try { contents = await readFile(archive === 0 ? path : `${path}.${archive}`, 'utf8'); }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
-      throw error;
-    }
-    for (const line of contents.split(/\r?\n/).reverse()) {
-      let entry: LogEntry | undefined;
-      try { entry = JSON.parse(line) as LogEntry; }
-      catch { continue; }
-      if (!entry || typeof entry.message !== 'string' || typeof entry.at !== 'string' ||
-          !['error', 'warn', 'info'].includes(entry.level) || (level && level !== entry.level)) continue;
-      entries.push(entry);
-      if (entries.length >= lines) break;
-    }
-  }
-  entries.reverse();
+  const entries = await readGatewayLogs(home, { limit: lines, level });
   if (json) return console.log(JSON.stringify(entries));
   for (const entry of entries) {
     const details = Array.isArray(entry.details) && entry.details.map(value => typeof value === 'string' ? value : JSON.stringify(value)).join(' ');
@@ -142,7 +124,10 @@ async function portAvailable(port: number) {
 async function checkOllama(origin: string, expected: string[], strict: boolean) {
   try {
     const response = await fetch(origin + '/api/tags', { redirect: 'error', signal: AbortSignal.timeout(2500) });
-    if (!response.ok) throw new Error();
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new Error();
+    }
     const { models } = await response.json() as { models: { name: string; remote_host?: string; remote_model?: string }[] };
     const local = models.filter(model => !model.remote_host && !model.remote_model).map(model => model.name);
     const missing = expected.filter(model => !local.includes(model) && !local.includes(model + ':latest'));
@@ -162,7 +147,10 @@ async function checkEmbedding(config: Extract<ReturnType<typeof loadConfig>['con
       headers: { ...headers, 'content-type': 'application/json' },
       body: JSON.stringify({ model: config.model, input: ['PepsiDot doctor'] }),
     });
-    if (!response.ok) throw new Error();
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new Error();
+    }
     const data = (await response.json()).data;
     const vector = data?.[0]?.embedding;
     if (!Array.isArray(vector) || !vector.length || !vector.every(Number.isFinite)) throw new Error();
