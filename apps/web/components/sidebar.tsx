@@ -6,6 +6,7 @@ import type { ProfileName } from './profile-view.js';
 export type View =
   | { kind: 'chat' }
   | { kind: 'memory' }
+  | { kind: 'skills' }
   | { kind: 'apps' }
   | { kind: 'schedule' }
   | { kind: 'trace' }
@@ -116,6 +117,10 @@ export function Sidebar({
           >
             <Icon name="memory" />
             <span className="nav-item-label">记忆宫殿</span>
+          </button>
+          <button type="button" className={`nav-item${view.kind === 'skills' ? ' nav-active' : ''}`}
+            onClick={() => onView({ kind: 'skills' })}>
+            <Icon name="file" /><span className="nav-item-label">技能库</span>
           </button>
           <button
             type="button"

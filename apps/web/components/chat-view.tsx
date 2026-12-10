@@ -4,6 +4,7 @@ import remarkBreaks from 'remark-breaks';
 import remarkGfm from 'remark-gfm';
 import type { Event, Mutation, Privacy, Ticket } from '../../../packages/shared/protocol.js';
 import { CopyButton } from './copy-button.js';
+import { composerLimit, useComposerWorkspace } from './composer-workspace.js';
 import { highlight } from '../lib/highlight.js';
 import type { HistoryPage } from '../hooks/use-gateway-ws.js';
 import { BrandMark, Icon, type IconName } from '../icons.js';
@@ -504,10 +505,11 @@ export function ChatView({
 }) {
   const content = useRef<HTMLElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
+  const workspace = useComposerWorkspace(input, draft, setDraft, visible);
   const follow = useRef(true);
   const [away, setAway] = useState(false);
   const [loadingEarlier, setLoadingEarlier] = useState(false);
-  const anchor = useRef<{ height: number; top: number; events: Event[] } | undefined>(undefined);
+  const anchor = useRef<{ events: Event[]; turn: HTMLElement; offset: number } | undefined>(undefined);
   const previous = useRef(new Map<string, TurnView>());
   const source = useMemo(() => {
     if (!searchPage) return events;
@@ -536,8 +538,11 @@ export function ChatView({
   useLayoutEffect(() => {
     const node = content.current;
     if (!visible || !node) return;
-    if (anchor.current && anchor.current.events !== events && !loadingEarlier) {
-      node.scrollTop = anchor.current.top + node.scrollHeight - anchor.current.height;
+    if (!loadingEarlier && anchor.current && anchor.current.events !== events) {
+      const { turn, offset } = anchor.current;
+      if (node.contains(turn)) {
+        node.scrollTop += turn.getBoundingClientRect().top - node.getBoundingClientRect().top - offset;
+      }
       anchor.current = undefined;
     } else if (follow.current) node.scrollTop = node.scrollHeight;
   }, [events, visible, loadingEarlier]);
@@ -553,7 +558,10 @@ export function ChatView({
     const node = content.current;
     if (!onEarlier || !node || loadingEarlier) return;
     follow.current = false;
-    anchor.current = { height: node.scrollHeight, top: node.scrollTop, events };
+    const first = node.querySelector<HTMLElement>('article.turn');
+    anchor.current = first ? {
+      events, turn: first, offset: first.getBoundingClientRect().top - node.getBoundingClientRect().top,
+    } : undefined;
     setLoadingEarlier(true);
     try { await onEarlier(); }
     finally { setLoadingEarlier(false); }
@@ -661,28 +669,38 @@ export function ChatView({
         <div className="compose-container">
           <form
             className="composer"
+            {...workspace.formProps}
             onSubmit={event => {
               follow.current = true;
               onSend(event, 'chat');
             }}
           >
+            {workspace.picker}
             <textarea
               ref={input}
+              {...workspace.textareaProps}
               value={draft}
-              onChange={event => setDraft(event.target.value)}
+              onChange={event => {
+                setDraft(event.target.value);
+                workspace.textareaProps.onChange();
+              }}
               aria-label="消息"
               placeholder={busy ? '当前任务运行中，新消息将自动排队…' : '向 PepsiDot 发送指令，询问工作区或下达任务…'}
-              maxLength={24_000}
+              maxLength={composerLimit}
               rows={2}
               onKeyDown={event => {
+                workspace.handleKey(event);
+                if (event.defaultPrevented) return;
                 if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
                   event.preventDefault();
                   event.currentTarget.form?.requestSubmit();
                 }
               }}
             />
+            {workspace.feedback}
             <div className="composer-actions">
               <div className="composer-left">
+                {workspace.attachment}
                 <label className="privacy-toggle">
                   <input
                     type="checkbox"
