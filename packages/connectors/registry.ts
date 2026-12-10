@@ -1,11 +1,13 @@
 import { accessSync, statSync } from 'node:fs';
+import { dirname, isAbsolute } from 'node:path';
+import { Workspace } from '../tools/workspace.js';
 import { randomUUID } from 'node:crypto';
 import type { ChannelAdapter } from '../channels/types.js';
 import type { Config } from '../shared/config.js';
 import { localEndpoint } from '../shared/config.js';
 import type { Store } from '../memory/store.js';
 import type { ModelRouter } from '../router/models.js';
-import { compatibleModels } from '../router/models.js';
+import { compatibleHealth, compatibleModels } from '../router/models.js';
 import { compatibleConnection, type OutboundNetworkAuditor } from '../router/network.js';
 import type { MCPHostManager } from '../tools/mcp.js';
 import { MailDigestEngine } from './mail-digest.js';
@@ -14,9 +16,19 @@ import { MailWatcher, type DigestRow, type MailBatch, type MailClientFactory } f
 type Health = { status: string; detail?: string; tools?: number };
 const health = (ok: boolean, detail?: string): Health => ({ status:ok ? 'connected' : 'error', detail });
 const configured = (enabled: boolean) => ({ status:enabled ? 'configured' : 'unconfigured' });
-function pathHealth(path: string) {
-  try { accessSync(path,4); return health(statSync(path).isDirectory()); }
-  catch { return health(false,'目录不存在或不可读'); }
+function pathHealth(path: string, store: Store, config: Config) {
+  if (!isAbsolute(path)) return health(false,'Vault 路径需为宿主机绝对路径');
+  try {
+    accessSync(path,4);
+    if (!statSync(path).isDirectory()) return health(false,'Vault 路径需指向目录');
+  } catch { return health(false,'目录不存在或不可读'); }
+  if (!store.db.memory) {
+    try {
+      const home = dirname(dirname(store.db.name));
+      new Workspace(path,config.privacy_rules,home,config.privacy_rules_sensitive).resolve('.');
+    } catch { return health(false,'Vault 路径未通过工作区沙箱校验'); }
+  }
+  return health(true);
 }
 
 export function digestContent(row: DigestRow) {
@@ -75,7 +87,7 @@ export class ConnectorRegistry {
       mcp: this.config.mcp.map(server => ({ id:server.name,label:server.name,transport:server.transport,
         permission:'逐工具 L0/L2/L3', ...configured(true),...this.checks.get('mcp:' + server.name),...this.mcp.health(server.name) })),
       vaults: this.config.vaults.map(vault => ({ id:vault.id,label:vault.id,path:vault.path,privacy:vault.privacy,permission:'L0',
-        ...counts.get(vault.id),...pathHealth(vault.path) })),
+        ...counts.get(vault.id),...pathHealth(vault.path,this.store,this.config) })),
       webhooks: Object.entries(this.config.webhooks).map(([id,hook]) => ({
         id,label:id,permission:'L0',...health(Boolean(process.env[hook.secret_env]),'HMAC 验证'),
         lastReceivedAt:db.prepare('SELECT max(received_at) at FROM webhook_events WHERE hook_id=?').pluck().get(id),
@@ -108,7 +120,7 @@ export class ConnectorRegistry {
       } else if (kind === 'vaults') {
         const vault = this.config.vaults.find(vault => vault.id === id);
         if (!vault) return;
-        result = pathHealth(vault.path);
+        result = pathHealth(vault.path,this.store,this.config);
       } else if (kind === 'webhooks' && Object.hasOwn(this.config.webhooks,id)) {
         result = health(Boolean(process.env[this.config.webhooks[id].secret_env]),'检查 HMAC 环境变量');
       } else if (kind === 'models' && id === 'local') {
@@ -117,14 +129,20 @@ export class ConnectorRegistry {
           const origin = localEndpoint(backend.base_url).origin;
           const send = this.network.for({ privacy:'STRICT_LOCAL' },'ollama',origin,backend.allow_private_lan);
           const response = await send(origin+'/api/tags',{ signal });
-          const payload = await response.json() as { models?: { name:string; remote_host?:string; remote_model?:string }[] };
-          result = health(response.ok && Boolean(payload.models?.some(model =>
-            !model.remote_host && !model.remote_model && [backend.model,backend.model+':latest'].includes(model.name))), '检查已安装的本地模型');
+          if (!response.ok) {
+            await response.body?.cancel();
+            result = health(false,'Ollama 返回 HTTP ' + response.status);
+          } else {
+            const payload = await response.json() as { models?: { name:string; remote_host?:string; remote_model?:string }[] };
+            result = health(Boolean(payload.models?.some(model =>
+              !model.remote_host && !model.remote_model && [backend.model,backend.model+':latest'].includes(model.name))), '检查已安装的本地模型');
+          }
         } else {
           const connection = compatibleConnection(backend);
-          const models = await compatibleModels(this.network.for({ privacy:'STRICT_LOCAL' },
-            'local_llm',connection.origin,backend.allow_private_lan),connection,signal);
-          result = health(Boolean(models?.includes(backend.model)),'检查 /models 中的模型');
+          const send = this.network.for({ privacy:'STRICT_LOCAL' },'local_llm',connection.origin,backend.allow_private_lan);
+          const models = await compatibleModels(send,connection,signal);
+          result = models ? health(models.includes(backend.model),'检查 /models 中的模型') :
+            health(await compatibleHealth(send,connection,signal),'检查 /health');
         }
       } else if (kind === 'models') {
         const model = this.cloudModels().find(([key]) => key === id)?.[1];

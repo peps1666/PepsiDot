@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { markedPrivate, atomicWrite, type Workspace } from '../tools/workspace.js';
 import type { Store } from '../memory/store.js';
@@ -6,6 +7,8 @@ import type { ApprovalHub } from '../tools/approval.js';
 import type { ChannelAdapter, Incoming } from './types.js';
 import { ChannelEgressGate } from './egress.js';
 
+const maxCards = 1024;
+const dedupRetention = 7 * 24 * 60 * 60_000;
 const maxAttachment = 10 * 1024 * 1024;
 export const privateSession = (name: string) => name.startsWith('private-');
 
@@ -23,15 +26,28 @@ export class ChannelHub {
   private selected = new Map<ChannelAdapter, string>();
   private bursts = new Map<ChannelAdapter, { timer: ReturnType<typeof setTimeout>; texts: string[]; session: string }>();
   private cards = new Set<string>();
+  private sendingCards = new Set<string>();
+  private stop = new AbortController();
+  private nextPrune = 0;
 
   constructor(private adapters: ChannelAdapter[], private store: Store, private workspace: Workspace,
     private gate: ChannelEgressGate, private approvals: ApprovalHub, private sessions: Sessions) {}
 
   private deliver(adapter: ChannelAdapter, scope: { turn?: string; privacy: Privacy },
-    payload: Parameters<ChannelEgressGate['send']>[2], summarySource?: string) {
-    const pending = this.gate.send(adapter, scope, payload, summarySource).catch(() => {
-      console.error(`PepsiDot ${adapter.channel} 消息发送失败`);
-    }).finally(() => this.deliveries.delete(pending));
+    payload: Parameters<ChannelEgressGate['send']>[2], summarySource?: string, card?: string) {
+    const signal = this.stop.signal;
+    if (signal.aborted) return;
+    if (card) this.sendingCards.add(card);
+    const pending = this.gate.send(adapter, scope, payload, summarySource, signal).then(() => {
+      if (!card || signal.aborted) return;
+      this.cards.add(card);
+      if (this.cards.size > maxCards) this.cards.delete(this.cards.values().next().value!);
+    }).catch(() => {
+      if (!signal.aborted) console.error(`PepsiDot ${adapter.channel} 消息发送失败`);
+    }).finally(() => {
+      this.deliveries.delete(pending);
+      if (card) this.sendingCards.delete(card);
+    });
     this.deliveries.add(pending);
   }
 
@@ -48,10 +64,14 @@ export class ChannelHub {
           } catch { return '参数已变化，请刷新后审批'; }
         },
         resolve: (user, item, state) => {
-          const linked = this.store.db.prepare<[string], { ticket: string }>('SELECT ticket FROM approval_items WHERE id=?').get(item);
+          const linked = this.store.db.prepare<[string], { ticket: string }>(
+            "SELECT ticket FROM approval_items WHERE id=? AND status='PENDING_VERIFICATION'",
+          ).get(item);
           if (user !== adapter.owner || !linked || !this.publicTicket(this.store.ticket(linked.ticket))) return '审批不可用';
-          this.sessions.approval(this.approvals.resolve(item, state, adapter.channel));
-          return '核实状态已更新';
+          try {
+            this.sessions.approval(this.approvals.resolve(item, state, adapter.channel));
+            return '核实状态已更新';
+          } catch { return '参数已变化，请刷新后核实'; }
         },
       }));
     }
@@ -61,6 +81,7 @@ export class ChannelHub {
   }
 
   async close() {
+    this.stop.abort();
     for (const burst of this.bursts.values()) clearTimeout(burst.timer);
     this.bursts.clear();
     await Promise.allSettled(this.stops.map(stop => stop()));
@@ -83,7 +104,7 @@ export class ChannelHub {
 
   async notify(target: 'web' | 'feishu' | 'telegram', scope: { turn?: string; privacy: Privacy }, text: string) {
     const adapter = this.adapters.find(adapter => adapter.channel === target);
-    if (adapter) await this.gate.send(adapter, scope, { text });
+    if (adapter) await this.gate.send(adapter, scope, { text }, undefined, this.stop.signal);
   }
 
   approval(ticket: Ticket) {
@@ -93,19 +114,22 @@ export class ChannelHub {
     if (!pending && !verification && !expired) return;
     const mode = pending ? 'approval' : verification ? 'verify' : 'expired';
     for (const adapter of this.adapters) {
-      if (verification && adapter.channel !== 'feishu') continue;
       const key = `${adapter.channel}:${ticket.id}:${mode}`;
-      if (this.cards.has(key)) continue;
-      this.cards.add(key);
+      if (this.cards.has(key) || this.sendingCards.has(key)) continue;
       const scope = { turn: ticket.turn, privacy: this.privacy(ticket.turn) };
-      this.deliver(adapter, scope, expired ? { text: '审批已超时，当前会话已释放。' } : { ticket, verification });
+      this.deliver(adapter, scope, mode === 'expired' ? { text: '审批已超时，当前会话已释放。' } : { ticket, verification: mode === 'verify' }, undefined, key);
     }
   }
 
   private async receive(adapter: ChannelAdapter, message: Incoming) {
-    if (!message.privateChat || message.user !== adapter.owner) return;
+    if (this.stop.signal.aborted || !message.privateChat || message.user !== adapter.owner) return;
+    const now = Date.now();
+    if (now >= this.nextPrune) {
+      this.store.db.prepare('DELETE FROM channel_dedup WHERE received_at < ?').run(now - dedupRetention);
+      this.nextPrune = now + 60 * 60_000;
+    }
     if (!this.store.db.prepare('INSERT OR IGNORE INTO channel_dedup VALUES (?,?,?)')
-      .run(adapter.channel, message.id, Date.now()).changes) return;
+      .run(adapter.channel, message.id, now).changes) return;
     const text = message.text.trim();
     let session = this.selected.get(adapter) ?? 'main';
     const notify = (text: string) => this.deliver(adapter, { privacy: 'PUBLIC' }, { text });
@@ -182,7 +206,7 @@ export class ChannelHub {
           const removed = lines.filter(line => line.startsWith('-') && !line.startsWith('---')).length;
           return `${file.path}（+${added} / -${removed} 行）`;
         });
-        const output = changes.length ? changes.join('\n') + '\n请在 Web 控制台查看差异或撤销。' :
+        const output = changes.length ? [reply, error, ...changes, '请在 Web 控制台查看差异或撤销。'].filter(Boolean).join('\n') :
           event.status === 'finished' ? reply || '已处理。' : error || '任务已停止。';
         this.deliver(adapter, scope, { text: output }, event.status === 'finished' ? text + '\n' + reply : undefined);
       });
@@ -195,10 +219,15 @@ export class ChannelHub {
     const attachment = message.attachment!;
     if ((attachment.size ?? 0) > maxAttachment) throw new Error('附件过大');
     const day = new Date().toLocaleDateString('sv-SE').replaceAll('-', '');
-    const safe = (text: string) => text.replace(/[^\p{L}\p{N}_.-]/gu, '_').slice(0, 105);
+    const filename = attachment.name.replace(/[ .]+$/, '').replace(/[^\p{L}\p{N}_.-]/gu, '_');
+    const name = Array.from(filename).slice(0, 47).join('').replace(/\.+$/, '') || 'attachment';
+    const sensitive = /\.(?:pem|key|pfx|p12)$/i;
+    if (sensitive.test(filename) || sensitive.test(name)) throw new Error('附件扩展名已被工作区拦截');
     mkdirSync(this.workspace.resolve('inbox', true), { recursive: true });
     mkdirSync(this.workspace.resolve('inbox/' + day, true), { recursive: true });
-    const path = `inbox/${day}/${safe(message.id)}-${safe(attachment.name)}`;
+    const id = /^[a-z0-9_-]{1,30}$/i.test(message.id) ? message.id :
+      createHash('sha256').update(message.id).digest('hex').slice(0, 24);
+    const path = `inbox/${day}/${id}-${name}`;
     const chunks: Uint8Array[] = [];
     let size = 0;
     for await (const chunk of await attachment.read()) {

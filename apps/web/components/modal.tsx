@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, type ReactNode } from 'react';
+import { useLayoutEffect, useId, useRef, type ReactNode } from 'react';
 import { Icon, type IconName } from '../icons.js';
 
 export function Modal({
@@ -17,16 +17,32 @@ export function Modal({
   wide?: boolean;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
+  const pressedBackdrop = useRef(false);
   const titleId = useId();
-  useEffect(() => {
+  useLayoutEffect(() => {
     const node = dialog.current;
+    const previous = document.activeElement;
     if (node && !node.open) node.showModal();
+    return () => {
+      if (node?.open) node.close();
+      if (previous instanceof HTMLElement && previous.isConnected) previous.focus({ preventScroll: true });
+    };
   }, []);
   return (
     <dialog
       ref={dialog}
       aria-labelledby={titleId}
       className={wide ? 'wide' : ''}
+      onPointerDown={event => {
+        const rect = event.currentTarget.getBoundingClientRect();
+        pressedBackdrop.current = event.target === event.currentTarget &&
+          (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom);
+      }}
+      onClick={event => {
+        if (!pressedBackdrop.current || event.target !== event.currentTarget) return;
+        const rect = event.currentTarget.getBoundingClientRect();
+        if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) close();
+      }}
       onCancel={event => {
         event.preventDefault();
         close();

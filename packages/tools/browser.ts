@@ -1,7 +1,8 @@
 import { createServer } from 'node:http';
-import { connect } from 'node:net';
+import { connect, type Socket } from 'node:net';
 import type { Duplex } from 'node:stream';
 import { once } from 'node:events';
+import { setTimeout as delay } from 'node:timers/promises';
 import { chromium, type BrowserContext, type Page, type Route } from 'playwright';
 import { z } from 'zod';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -22,22 +23,27 @@ export type BrowserFixture = { channel?: string; origin: string; route: (route: 
 
 export class BrowserSandbox {
   private started?: Promise<BrowserContext>;
+  private closing = false;
+  private creating = new Map<string, Promise<Page>>();
   private pages = new Map<string, Page>();
   private writable = new Set<Page>();
   private active = new WeakMap<Page,Meta>();
-  private handedOff = new WeakSet<Page>();
   private sockets = new Set<Duplex>();
   private proxy = createServer((_request, response) => { response.writeHead(403).end(); });
 
   constructor(private profile: string, private store: Store, private fixture?: BrowserFixture) {
-    this.proxy.on('connect', async (request, client, head) => {
+    this.proxy.on('connect', async (request, socket, head) => {
+      const client = socket as Socket;
+      this.sockets.add(client);
+      client.once('close', () => this.sockets.delete(client));
+      client.setTimeout(8_000, () => client.destroy());
       client.on('error', () => client.destroy());
       try {
         const { address } = await publicHttps('https://' + request.url);
         if (client.destroyed) return;
         const upstream = connect(443, address);
-        this.sockets.add(client);
         this.sockets.add(upstream);
+        upstream.setTimeout(8_000, () => upstream.destroy());
         const close = () => {
           client.destroy();
           upstream.destroy();
@@ -48,6 +54,8 @@ export class BrowserSandbox {
         upstream.once('close', close);
         upstream.on('error', close);
         upstream.on('connect', () => {
+          client.setTimeout(30_000);
+          upstream.setTimeout(30_000);
           client.write('HTTP/1.1 200 Connection Established\r\n\r\n');
           if (head.length) upstream.write(head);
           upstream.pipe(client).pipe(upstream);
@@ -75,8 +83,15 @@ export class BrowserSandbox {
         const url = new URL(request.url());
         const page = request.frame().page();
         const meta = this.active.get(page);
-        const blocked = url.protocol !== 'https:' || meta?.signal.aborted || meta?.scope.privacy === 'STRICT_LOCAL' ||
-          !['GET', 'HEAD', 'OPTIONS'].includes(request.method()) && !this.writable.has(page) && !this.handedOff.has(page);
+        const readOnly = ['GET', 'HEAD', 'OPTIONS'].includes(request.method());
+        const allowed = () => meta && this.active.get(page) === meta && !meta.signal.aborted &&
+          !meta.scope.localOnly && meta.scope.privacy !== 'STRICT_LOCAL' && (readOnly || this.writable.has(page));
+        let blocked = !allowed() || url.protocol !== 'https:';
+        if (!blocked && url.origin !== this.fixture?.origin) {
+          try { await publicHttps(url.href); }
+          catch { blocked = true; }
+        }
+        blocked ||= !allowed();
         if (meta) {
           this.store.audit(meta.scope.turn,'web',url.host,meta.scope.privacy,blocked ? 0 :
             Buffer.byteLength(request.method()+' '+url.host+url.pathname+url.search)+(request.postDataBuffer()?.length ?? 0),!!blocked);
@@ -95,19 +110,29 @@ export class BrowserSandbox {
     const prior = this.pages.get(session);
     if (prior && !prior.isClosed()) return prior;
     if (!create) throw new Error('请先打开网页');
-    this.started ??= this.start().catch(async error => {
-      await this.stopProxy();
-      this.started = undefined;
-      throw error;
-    });
-    const context = await this.started;
+    if (this.closing) throw new Error('浏览器已关闭');
+    let pending = this.creating.get(session);
+    if (!pending) {
+      this.started ??= this.start().catch(async error => {
+        await this.stopProxy();
+        this.started = undefined;
+        throw error;
+      });
+      pending = this.started.then(async context => {
+        if (this.closing) throw new Error('浏览器已关闭');
+        const page = await context.newPage();
+        this.pages.set(session, page);
+        return page;
+      }).finally(() => this.creating.delete(session));
+      this.creating.set(session, pending);
+    }
+    const page = await pending;
     meta.signal.throwIfAborted();
-    const page = await context.newPage();
-    this.pages.set(session, page);
     return page;
   }
 
   private async observe(page:Page, meta:Meta, run:()=>Promise<string>) {
+    if (this.active.has(page)) throw new Error('浏览器页面正在处理其他操作');
     this.active.set(page,meta);
     try { return await run(); }
     finally { this.active.delete(page); }
@@ -129,11 +154,9 @@ export class BrowserSandbox {
       await page.locator('[autocomplete^="cc-"]').count()) reason = '支付';
     meta.signal.throwIfAborted();
     if (reason) {
-      this.handedOff.add(page);
       meta.browserHandoff?.(reason, url.origin + url.pathname);
       return 'BROWSER_HANDOFF：请在隔离浏览器中手动处理' + reason;
     }
-    this.handedOff.delete(page);
     return externalContent(title + '\n' + url.toString() + '\n' + tree.slice(0, 16000));
   }
 
@@ -167,6 +190,8 @@ export class BrowserSandbox {
               }
               meta.signal.throwIfAborted();
               await page.locator(button).click();
+              await delay(200, undefined, { signal: meta.signal });
+              await page.waitForLoadState('networkidle', { timeout: 1_000 }).catch(() => {});
               return await this.snapshot(page,meta);
             } finally { this.writable.delete(page); }
           });
@@ -184,6 +209,7 @@ export class BrowserSandbox {
   }
 
   private async call(name:string, tool:ToolDefinition, input:Record<string,unknown>, meta:Meta) {
+    if (meta.scope.privacy === 'STRICT_LOCAL' || meta.scope.localOnly) throw new Error('当前回合已禁用联网浏览器');
     const server = new Server({name:'pepsidot-playwright',version:'1.0.0'},{capabilities:{tools:{}}});
     server.setRequestHandler(ListToolsRequestSchema,async () => ({
       tools:[{name,description:tool.description,inputSchema:{ ...tool.schema,type:'object' }}],
@@ -213,7 +239,8 @@ export class BrowserSandbox {
   }
 
   async close() {
-    try { await (await this.started)?.close(); }
+    this.closing = true;
+    try { await (await this.started?.catch(() => undefined))?.close(); }
     finally { await this.stopProxy(); }
   }
 }

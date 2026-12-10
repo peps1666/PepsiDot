@@ -1,7 +1,8 @@
+import { randomUUID } from 'node:crypto';
 import { Client, EventDispatcher, LoggerLevel, WSClient } from '@larksuiteoapi/node-sdk';
 import { z } from 'zod';
 import type { Ticket } from '../shared/protocol.js';
-import { itemLabel, type ChannelAdapter } from './types.js';
+import { sendChannelText, itemLabel, retryChannelSend, type ChannelAdapter } from './types.js';
 
 const plain = (content: string) => ({ tag: 'plain_text', content });
 const button = (label: string, value: object, form = false) => ({
@@ -24,6 +25,11 @@ export function feishuCard(ticket: Ticket, verification = false) {
   }];
   return { schema: '2.0', header: { title: plain(verification ? '审批待核实' : '逐项审批 · 15 分钟有效') }, body: { elements } };
 }
+
+const messageContent = z.object({
+  text: z.string().optional(), file_key: z.string().optional(),
+  file_name: z.string().optional(), image_key: z.string().optional(),
+});
 
 const actionSchema = z.object({
   operator: z.object({ open_id: z.string() }),
@@ -61,15 +67,18 @@ export function feishuAdapter(owner: string, appId: string, appSecret: string): 
         method:'POST', headers:{ 'content-type':'application/json' },
         body:JSON.stringify({ app_id:appId, app_secret:appSecret }), redirect:'error', signal:AbortSignal.timeout(6000),
       });
-      return response.ok && (await response.json() as { code?: number }).code === 0;
+      if (!response.ok) { await response.body?.cancel(); return false; }
+      return (await response.json() as { code?: number }).code === 0;
     },
     start(handlers) {
       const dispatcher = new EventDispatcher({ loggerLevel: LoggerLevel.error }).register({
         'im.message.receive_v1': ({ sender, message }) => {
-          if (sender.sender_id?.open_id !== owner || message.chat_type !== 'p2p') return;
-          const content = JSON.parse(message.content) as {
-            text?: string; file_key?: string; file_name?: string; image_key?: string;
-          };
+          if (sender?.sender_id?.open_id !== owner || message?.chat_type !== 'p2p') return;
+          let raw: unknown;
+          try { raw = JSON.parse(message.content); } catch { return; }
+          const parsed = messageContent.safeParse(raw);
+          if (!parsed.success) return;
+          const content = parsed.data;
           const key = content.file_key ?? content.image_key;
           void handlers.receive({
             id: message.message_id, user: owner, privateChat: true, text: content.text ?? '',
@@ -89,16 +98,24 @@ export function feishuAdapter(owner: string, appId: string, appSecret: string): 
       void connection.start({ eventDispatcher: dispatcher }).catch(() => console.error('PepsiDot 飞书长连接失败'));
       return () => connection.close({ force: true });
     },
-    async send(payload) {
-      const text = 'text' in payload;
-      const response = await client.im.message.create({
-        params: { receive_id_type: 'open_id' },
-        data: {
-          receive_id: owner, msg_type: text ? 'text' : 'interactive',
-          content: JSON.stringify(text ? { text: payload.text } : feishuCard(payload.ticket, payload.verification)),
-        },
-      });
-      if (response.code) throw new Error('飞书拒绝了消息');
+    async send(payload, signal) {
+      const send = async (msg_type: 'text' | 'interactive', content: object) => {
+        const uuid = randomUUID();
+        try {
+          await retryChannelSend(async () => {
+            const response = await client.im.message.create({
+              params: { receive_id_type: 'open_id' },
+              data: { receive_id: owner, msg_type, content: JSON.stringify(content), uuid },
+            });
+            if (response.code) throw Object.assign(new Error('飞书拒绝了消息'), {
+              status: response.code === 99991400 ? 429 : response.code,
+            });
+          }, signal);
+        } catch (error) { throw new Error('飞书消息发送失败', { cause: error }); }
+      };
+      if ('text' in payload) {
+        await sendChannelText(payload.text, text => send('text', { text }));
+      } else await send('interactive', feishuCard(payload.ticket, payload.verification));
     },
   };
 }

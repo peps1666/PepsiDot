@@ -2762,6 +2762,71 @@ button.history-toggle[aria-expanded="true"], button.history-toggle[aria-expanded
 
 .chat-main-column { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .chat-main-column > .chat-layout { flex: 1; }
+.workspace-view[hidden] { display: none; }
+
+.toast-stack {
+  position: absolute;
+  z-index: 20;
+  top: calc(var(--topbar-height) + 0.65rem);
+  right: 0.85rem;
+  width: min(360px, calc(100% - 1.7rem));
+  display: grid;
+  gap: 0.5rem;
+  pointer-events: none;
+}
+
+.toast-stack .mail-toast, .workbench-toast {
+  position: static;
+  width: 100%;
+  pointer-events: auto;
+}
+
+.workbench-toast {
+  display: flex;
+  align-items: start;
+  justify-content: space-between;
+  gap: 0.5rem;
+  overflow-wrap: anywhere;
+  padding: 0.75rem;
+  border: 1px solid var(--border-default);
+  border-inline-start: 3px solid #db545d;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-lg);
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.stream { overflow-anchor: none; }
+.back-to-bottom {
+  grid-area: 1 / 1 / 2 / 2;
+  position: absolute;
+  inset-inline-end: 1.25rem;
+  inset-block-end: 0.75rem;
+  z-index: 2;
+}
+.reply-copy { margin-inline-start: auto; font-size: 0.75rem; color: var(--ink-muted); padding: 0.25rem 0.5rem; }
+.profile-editor:focus-within { outline: 2px solid var(--accent); outline-offset: -2px; }
+.rail-actions button { min-height: 36px; }
+@media (pointer: coarse) { .rail-actions button { min-height: 44px; opacity: 1; } }
+.memory-meta { display: block; color: var(--ink-muted); }
+.trace-search { max-width: 28rem; margin-block: 0.5rem 1rem; }
+
+.syntax-comment { color: #64748b; font-style: italic; }
+.syntax-keyword, .syntax-tag { color: #7844a8; }
+.syntax-string { color: #167249; }
+.syntax-number, .syntax-operator { color: #92561c; }
+[data-theme="dark"] .syntax-comment { color: #9daec1; }
+[data-theme="dark"] .syntax-keyword, [data-theme="dark"] .syntax-tag { color: #d8adff; }
+[data-theme="dark"] .syntax-string { color: #83d9a6; }
+[data-theme="dark"] .syntax-number, [data-theme="dark"] .syntax-operator { color: #f6c188; }
 .mail-context {
   flex-shrink: 0;
   width: min(820px, 100% - 2rem);

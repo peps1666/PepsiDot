@@ -1,8 +1,11 @@
-import { isValidElement, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
-import Markdown from 'react-markdown';
+import { isValidElement, memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import Markdown, { type Components } from 'react-markdown';
 import remarkBreaks from 'remark-breaks';
 import remarkGfm from 'remark-gfm';
 import type { Event, Mutation, Privacy, Ticket } from '../../../packages/shared/protocol.js';
+import { CopyButton } from './copy-button.js';
+import { highlight } from '../lib/highlight.js';
+import type { HistoryPage } from '../hooks/use-gateway-ws.js';
 import { BrandMark, Icon, type IconName } from '../icons.js';
 
 export function scrollToTurn(id: string) {
@@ -63,7 +66,7 @@ const examples: { title: string; desc: string; icon: IconName; text: string }[] 
 
 type TurnView = { start: Extract<Event, { type: 'start' }>; records: Event[]; status?: string };
 
-function groupTurns(events: Event[]) {
+function groupTurns(events: Event[], previous: Map<string, TurnView>) {
   const turns = new Map<string, TurnView>();
   for (const event of events) {
     if (event.type === 'start') turns.set(event.turn, { start: event, records: [] });
@@ -71,7 +74,14 @@ function groupTurns(events: Event[]) {
     if (event.type === 'done' && turn) turn.status = event.status;
     if (turn && event.type !== 'start') turn.records.push(event);
   }
-  return [...turns.values()];
+  for (const [id, turn] of turns) {
+    const old = previous.get(id);
+    if (old?.start === turn.start && old.records.length === turn.records.length &&
+      old.records.every((event, index) => event === turn.records[index])) {
+      turns.set(id, old);
+    }
+  }
+  return turns;
 }
 
 function extractText(node: ReactNode): string {
@@ -82,34 +92,44 @@ function extractText(node: ReactNode): string {
 }
 
 function CodeBlock({ children }: { children?: ReactNode }) {
-  const [copied, setCopied] = useState(false);
   const codeEl = isValidElement<{ className?: string; children?: ReactNode }>(children) ? children : undefined;
-  const langMatch = codeEl?.props.className?.match(/language-([\w-]+)/);
-  const lang = langMatch?.[1] ?? 'code';
+  const lang = codeEl?.props.className?.match(/language-([\w-]+)/)?.[1] ?? 'code';
   const raw = extractText(codeEl?.props.children ?? children).replace(/\n$/, '');
-
-  const copy = () => {
-    void navigator.clipboard?.writeText(raw).then(() => {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1600);
-    });
-  };
+  const tokens = useMemo(() => highlight(raw, lang), [raw, lang]);
 
   return (
     <div className="code-block">
       <div className="code-block-header">
         <span>{lang}</span>
-        <button type="button" className="code-copy-btn" onClick={copy}>
-          <Icon name={copied ? 'check' : 'copy'} />
-          {copied ? '已复制' : '复制'}
-        </button>
+        <CopyButton text={raw} />
       </div>
-      <pre>{children}</pre>
+      <pre><code>{tokens.map((token, index) => token.kind
+        ? <span key={index} className={'syntax-' + token.kind}>{token.text}</span>
+        : token.text)}</code></pre>
     </div>
   );
 }
 
-function DiffCard({ mutation, undo }: { mutation: Mutation; undo: () => void }) {
+const diffStatuses = {
+  applied: ['文件差异', 'green'],
+  undone: ['已撤销', 'neutral'],
+  writing: ['正在写入', 'amber'],
+  undoing: ['正在撤销', 'amber'],
+  failed: ['修改失败', 'red'],
+  uncertain: ['状态待核实', 'amber'],
+} as const;
+
+function DiffCard({ mutation, undo }: { mutation: Mutation; undo: () => Promise<void> }) {
+  const lock = useRef(false);
+  const [undoing, setUndoing] = useState(false);
+  const [label, tone] = diffStatuses[mutation.status];
+  const requestUndo = async () => {
+    if (lock.current) return;
+    lock.current = true;
+    setUndoing(true);
+    try { await undo(); }
+    finally { lock.current = false; setUndoing(false); }
+  };
   return (
     <details className="tool-card">
       <summary>
@@ -117,8 +137,8 @@ function DiffCard({ mutation, undo }: { mutation: Mutation; undo: () => void }) 
           <Icon name="diff" />
         </span>
         <code>{mutation.path}</code>
-        <small className={`pill ${mutation.status === 'undone' ? 'neutral' : 'green'}`}>
-          {mutation.status === 'undone' ? '已撤销' : '文件差异'}
+        <small className={`pill ${undoing ? 'amber' : tone}`}>
+          {undoing ? '正在撤销' : label}
         </small>
         <span className="disclosure">
           <Icon name="chevron" />
@@ -149,12 +169,12 @@ function DiffCard({ mutation, undo }: { mutation: Mutation; undo: () => void }) 
       <div className="tool-actions">
         <span>{mutation.status === 'applied' ? '修改已写入工作区并保存快照' : mutation.status === 'undone' ? '已按快照恢复原文件' : '等待核实磁盘状态'}</span>
         {mutation.status === 'applied' ? (
-          <button type="button" className="btn-sm" onClick={undo}>
+          <button type="button" className="btn-sm" disabled={undoing} onClick={() => void requestUndo()}>
             <Icon name="undo" />
             撤销改动
           </button>
         ) : (
-          <small>{mutation.status === 'undone' ? '已恢复' : '待核实'}</small>
+          <small>{mutation.status === 'undone' ? '已恢复' : label}</small>
         )}
       </div>
     </details>
@@ -212,6 +232,196 @@ function TicketCard({
   );
 }
 
+const markdownComponents: Components = {
+  img: ({ alt }) => <>{alt}</>,
+  a: ({ href, children, title }) => <a href={href} title={title} target="_blank" rel="noopener noreferrer">{children}</a>,
+  pre: ({ children }) => <CodeBlock>{children}</CodeBlock>,
+};
+
+function AssistantMarkdown({ text }: { text: string }) {
+  return useMemo(() => <Markdown remarkPlugins={[remarkGfm, remarkBreaks]} components={markdownComponents}>{text}</Markdown>, [text]);
+}
+
+type TurnProps = {
+  turn: TurnView;
+  highlighted: boolean;
+  isLast: boolean;
+  busy: boolean;
+  connected: boolean;
+  mutations: Record<string, Mutation>;
+  tickets: Record<string, Ticket>;
+  unattached: Mutation[];
+  onUndo: (mutation: Mutation) => Promise<void>;
+  onReviewTicket: (id: string) => void;
+  onResolveItem: (id: string, status: 'DONE' | 'FAILED') => void;
+  onRetry: (turn: string) => void;
+};
+
+const TurnItem = memo(function TurnItem({
+  turn, highlighted, isLast, busy, connected, mutations, tickets, unattached, onUndo, onReviewTicket, onResolveItem, onRetry,
+}: TurnProps) {
+  const output: ReactNode[] = [];
+  let buffer = '';
+  let bufferIndex = 0;
+  let assistantText = '';
+  const flush = () => {
+    if (!buffer) return;
+    output.push(
+      <div className="reply" key={'reply-' + bufferIndex}>
+        <AssistantMarkdown text={buffer} />
+      </div>,
+    );
+    buffer = '';
+  };
+  const emitted = new Set<string>();
+  const toolResults = new Map(turn.records.flatMap(record => record.type === 'tool_result' ? [[record.call.id, record] as const] : []));
+  for (const [index, record] of turn.records.entries()) {
+    if (record.type === 'delta') {
+      if (!buffer) bufferIndex = index;
+      buffer += record.text;
+      assistantText += record.text;
+      continue;
+    }
+    if (record.type === 'tool') {
+      flush();
+      const result = toolResults.get(record.call.id);
+      output.push(
+        <details className="tool-card" key={`tool-${record.call.id}`}>
+          <summary>
+            <span className="icon-tile neutral">
+              <Icon name="terminal" />
+            </span>
+            <code>{record.call.name}</code>
+            <small className={`pill ${result ? 'green' : 'amber'}`}>
+              {result ? '已返回' : '运行中'}
+            </small>
+            <span className="disclosure">
+              <Icon name="chevron" />
+            </span>
+          </summary>
+          <div className="tool-card-body">
+            <div className="tool-section-label">调用参数</div>
+            <pre>{JSON.stringify(record.call.input, null, 2)}</pre>
+            {result?.type === 'tool_result' && (
+              <>
+                <div className="tool-section-label">返回输出</div>
+                <pre>{result.text}</pre>
+              </>
+            )}
+          </div>
+        </details>,
+      );
+    }
+    if (record.type === 'mutation') {
+      flush();
+      const mutation = mutations[record.mutation.id] ?? record.mutation;
+      output.push(<DiffCard key={mutation.id} mutation={mutation} undo={() => onUndo(mutation)} />);
+    }
+    if (record.type === 'approval' && !emitted.has(record.ticket.id)) {
+      flush();
+      emitted.add(record.ticket.id);
+      const ticket = tickets[record.ticket.id] ?? record.ticket;
+      output.push(
+        <TicketCard
+          ticket={ticket}
+          key={ticket.id}
+          review={() => onReviewTicket(ticket.id)}
+          onResolve={onResolveItem}
+        />,
+      );
+    }
+    if (record.type === 'BROWSER_HANDOFF') {
+      flush();
+      output.push(
+        <p className="turn-banner amber" role="status" key={index}>
+          <Icon name="browser" />
+          <span>
+            请在隔离浏览器中处理{record.reason} · {record.url}
+          </span>
+        </p>,
+      );
+    }
+    if (record.type === 'steer' || record.type === 'error') {
+      flush();
+      output.push(
+        <p
+          className={`turn-banner ${record.type === 'error' ? 'red' : 'blue'}`}
+          key={index}
+        >
+          <Icon name={record.type === 'error' ? 'alert' : 'plus'} />
+          <span>{record.text}</span>
+        </p>,
+      );
+    }
+  }
+  flush();
+  return (
+    <article className="turn" id={'turn-' + turn.start.turn} data-highlighted={highlighted} key={turn.start.turn}>
+      <div className="user-row">
+        <p className="bubble">{turn.start.text}</p>
+      </div>
+      <div className="assistant">
+        <div className="assistant-header">
+          <span className="avatar">
+            <BrandMark />
+          </span>
+          <span className="assistant-name">PepsiDot</span>
+              {assistantText && <CopyButton text={assistantText} label="复制回复" className="reply-copy" />}
+        </div>
+        {output}
+        {Object.values(tickets)
+          .filter(ticket => ticket.turn === turn.start.turn && !emitted.has(ticket.id))
+          .map(ticket => (
+            <TicketCard
+              ticket={ticket}
+              key={ticket.id}
+              review={() => onReviewTicket(ticket.id)}
+              onResolve={onResolveItem}
+            />
+          ))}
+        {turn.status === undefined && (
+          <p className="turn-status">
+            <span className="thinking-dots" aria-hidden="true"><i /><i /><i /></span>
+            处理中…
+          </p>
+        )}
+        {turn.status === 'cancelled' && (
+          <p className="turn-status">
+            <Icon name="stop" />
+            已停止
+          </p>
+        )}
+        {turn.status === 'interrupted' && (
+          <p className="turn-status">
+            <Icon name="alert" />
+            网关重启，任务已中断
+            {isLast && <button type="button" className="btn-sm" disabled={busy || !connected} onClick={() => onRetry(turn.start.turn)}>继续对话</button>}
+          </p>
+        )}
+        {isLast &&
+          unattached.map(change => (
+              <DiffCard key={change.id} mutation={change} undo={() => onUndo(change)} />
+            ))}
+      </div>
+    </article>
+  );
+});
+
+function matchesTurn(turn: TurnView, query: string) {
+  const pieces = [turn.start.text];
+  let response = '';
+  for (const record of turn.records) {
+    if (record.type === 'delta') response += record.text;
+    if (record.type === 'steer' || record.type === 'error' || record.type === 'tool_result') pieces.push(record.text);
+    if (record.type === 'mutation') pieces.push(record.mutation.path, record.mutation.diff);
+    if (record.type === 'tool') pieces.push(record.call.name);
+    if (record.type === 'BROWSER_HANDOFF') pieces.push(record.reason, record.url);
+  }
+  return [...pieces, response].some(text => text.toLowerCase().includes(query));
+}
+
+const noMutations: Mutation[] = [];
+
 export function ChatView({
   events,
   highlightedTurn,
@@ -228,7 +438,9 @@ export function ChatView({
   setStrict,
   draft,
   setDraft,
-  notice,
+  searchPage,
+  searchStatus,
+  visible,
   filter,
   clearFilter,
   onSend,
@@ -252,34 +464,78 @@ export function ChatView({
   setStrict: (value: boolean) => void;
   draft: string;
   setDraft: (value: string) => void;
-  notice: string;
+  searchPage?: HistoryPage;
+  searchStatus: string;
+  visible: boolean;
   filter: string;
   clearFilter: () => void;
   onSend: (event: FormEvent, action?: 'chat' | 'steer') => void;
   onCancel: () => void;
-  onUndo: (mutation: Mutation) => void;
+  onUndo: (mutation: Mutation) => Promise<void>;
   onReviewTicket: (ticketId: string) => void;
   onResolveItem: (item: string, status: 'DONE' | 'FAILED') => void;
 }) {
   const content = useRef<HTMLElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
   const follow = useRef(true);
+  const [away, setAway] = useState(false);
   const [loadingEarlier, setLoadingEarlier] = useState(false);
-  const turns = groupTurns(events);
+  const anchor = useRef<{ height: number; top: number; events: Event[] } | undefined>(undefined);
+  const previous = useRef(new Map<string, TurnView>());
+  const source = useMemo(() => {
+    if (!searchPage) return events;
+    const localTurns = new Set(events.map(event => event.turn));
+    return [...searchPage.events.filter(event => !localTurns.has(event.turn)), ...events];
+  }, [events, searchPage]);
+  const grouped = useMemo(() => groupTurns(source, previous.current), [source]);
+  useLayoutEffect(() => { previous.current = grouped; }, [grouped]);
+  const turns = [...grouped.values()];
   const last = turns.at(-1);
-  const filteredTurns = turns.filter(
-    turn => !filter || JSON.stringify(turn).toLowerCase().includes(filter.toLowerCase()),
-  );
+  const query = filter.trim().toLowerCase();
+  const filteredTurns = query ? turns.filter(turn => matchesTurn(turn, query)) : turns;
+  const visibleMutations = useMemo(() => searchPage
+    ? { ...Object.fromEntries(searchPage.mutations.map(mutation => [mutation.id, mutation])), ...mutations }
+    : mutations, [searchPage, mutations]);
+  const visibleTickets = useMemo(() => searchPage
+    ? { ...Object.fromEntries(searchPage.tickets.map(ticket => [ticket.id, ticket])), ...tickets }
+    : tickets, [searchPage, tickets]);
+  const unattached = useMemo(() => {
+    if (!Object.keys(visibleMutations).length) return noMutations;
+    const attached = new Set(source.flatMap(event => event.type === 'mutation' ? [event.mutation.id] : []));
+    const extras = Object.values(visibleMutations).filter(change => !attached.has(change.id));
+    return extras.length ? extras : noMutations;
+  }, [source, visibleMutations]);
 
-  useEffect(() => {
-    if (follow.current && content.current) {
-      content.current.scrollTop = content.current.scrollHeight;
-    }
-  }, [events]);
+  useLayoutEffect(() => {
+    const node = content.current;
+    if (!visible || !node) return;
+    if (anchor.current && anchor.current.events !== events && !loadingEarlier) {
+      node.scrollTop = anchor.current.top + node.scrollHeight - anchor.current.height;
+      anchor.current = undefined;
+    } else if (follow.current) node.scrollTop = node.scrollHeight;
+  }, [events, visible, loadingEarlier]);
+
+  useLayoutEffect(() => {
+    const node = input.current;
+    if (!node || !visible || CSS.supports('field-sizing', 'content')) return;
+    node.style.height = 'auto';
+    node.style.height = node.scrollHeight + 'px';
+  }, [draft, visible]);
+
+  const loadEarlier = async () => {
+    const node = content.current;
+    if (!onEarlier || !node || loadingEarlier) return;
+    follow.current = false;
+    anchor.current = { height: node.scrollHeight, top: node.scrollTop, events };
+    setLoadingEarlier(true);
+    try { await onEarlier(); }
+    finally { setLoadingEarlier(false); }
+  };
 
   useEffect(() => {
     if (!highlightedTurn) return;
     follow.current = false;
+    setAway(true);
     scrollToTurn(highlightedTurn);
   }, [highlightedTurn]);
 
@@ -290,7 +546,9 @@ export function ChatView({
         ref={content}
         onScroll={() => {
           const node = content.current!;
+          if (!visible) return;
           follow.current = node.scrollHeight - node.scrollTop - node.clientHeight < 120;
+          setAway(!follow.current);
         }}
         aria-label="对话记录"
       >
@@ -334,12 +592,8 @@ export function ChatView({
           </div>
         ) : (
           <div className="turns-container">
-            {onEarlier && <button className="load-earlier" type="button" disabled={loadingEarlier} onClick={() => {
-              follow.current = false;
-              setLoadingEarlier(true);
-              void onEarlier().finally(() => setLoadingEarlier(false));
-            }}>加载更早消息</button>}
-            {filter && (
+            {onEarlier && <button className="load-earlier" type="button" disabled={loadingEarlier} onClick={() => void loadEarlier()}>加载更早消息</button>}
+            {query && (
               <div className="filter-banner">
                 <span>
                   正在按关键词「<strong>{filter}</strong>」筛选，命中 {filteredTurns.length} / {turns.length} 轮对话
@@ -349,174 +603,34 @@ export function ChatView({
                 </button>
               </div>
             )}
-            {filteredTurns.map(turn => {
-              const output: ReactNode[] = [];
-              let buffer = '';
-              const flush = () => {
-                if (!buffer) return;
-                output.push(
-                  <div className="reply" key={output.length}>
-                    <Markdown
-                      remarkPlugins={[remarkGfm, remarkBreaks]}
-                      components={{
-                        img: ({ alt }) => <>{alt}</>,
-                        pre: ({ children }) => <CodeBlock>{children}</CodeBlock>,
-                      }}
-                    >
-                      {buffer}
-                    </Markdown>
-                  </div>,
-                );
-                buffer = '';
-              };
-              const emitted = new Set<string>();
-              for (const record of turn.records) {
-                if (record.type === 'delta') {
-                  buffer += record.text;
-                  continue;
-                }
-                if (record.type === 'tool') {
-                  flush();
-                  const result = turn.records.findLast(
-                    item => item.type === 'tool_result' && item.call.id === record.call.id,
-                  );
-                  output.push(
-                    <details className="tool-card" key={`tool-${record.call.id}`}>
-                      <summary>
-                        <span className="icon-tile neutral">
-                          <Icon name="terminal" />
-                        </span>
-                        <code>{record.call.name}</code>
-                        <small className={`pill ${result ? 'green' : 'amber'}`}>
-                          {result ? '已返回' : '运行中'}
-                        </small>
-                        <span className="disclosure">
-                          <Icon name="chevron" />
-                        </span>
-                      </summary>
-                      <div className="tool-card-body">
-                        <div className="tool-section-label">调用参数</div>
-                        <pre>{JSON.stringify(record.call.input, null, 2)}</pre>
-                        {result?.type === 'tool_result' && (
-                          <>
-                            <div className="tool-section-label">返回输出</div>
-                            <pre>{result.text}</pre>
-                          </>
-                        )}
-                      </div>
-                    </details>,
-                  );
-                }
-                if (record.type === 'mutation') {
-                  flush();
-                  const mutation = mutations[record.mutation.id] ?? record.mutation;
-                  output.push(<DiffCard key={mutation.id} mutation={mutation} undo={() => onUndo(mutation)} />);
-                }
-                if (record.type === 'approval' && !emitted.has(record.ticket.id)) {
-                  flush();
-                  emitted.add(record.ticket.id);
-                  const ticket = tickets[record.ticket.id] ?? record.ticket;
-                  output.push(
-                    <TicketCard
-                      ticket={ticket}
-                      key={ticket.id}
-                      review={() => onReviewTicket(ticket.id)}
-                      onResolve={onResolveItem}
-                    />,
-                  );
-                }
-                if (record.type === 'BROWSER_HANDOFF') {
-                  flush();
-                  output.push(
-                    <p className="turn-banner amber" role="status" key={output.length}>
-                      <Icon name="browser" />
-                      <span>
-                        请在隔离浏览器中处理{record.reason} · {record.url}
-                      </span>
-                    </p>,
-                  );
-                }
-                if (record.type === 'steer' || record.type === 'error') {
-                  flush();
-                  output.push(
-                    <p
-                      className={`turn-banner ${record.type === 'error' ? 'red' : 'blue'}`}
-                      key={output.length}
-                    >
-                      <Icon name={record.type === 'error' ? 'alert' : 'plus'} />
-                      <span>{record.text}</span>
-                    </p>,
-                  );
-                }
-              }
-              flush();
-              return (
-                <article className="turn" id={'turn-' + turn.start.turn} data-highlighted={highlightedTurn === turn.start.turn} key={turn.start.turn}>
-                  <div className="user-row">
-                    <p className="bubble">{turn.start.text}</p>
-                  </div>
-                  <div className="assistant">
-                    <div className="assistant-header">
-                      <span className="avatar">
-                        <BrandMark />
-                      </span>
-                      <span className="assistant-name">PepsiDot</span>
-                    </div>
-                    {output}
-                    {Object.values(tickets)
-                      .filter(ticket => ticket.turn === turn.start.turn && !emitted.has(ticket.id))
-                      .map(ticket => (
-                        <TicketCard
-                          ticket={ticket}
-                          key={ticket.id}
-                          review={() => onReviewTicket(ticket.id)}
-                          onResolve={onResolveItem}
-                        />
-                      ))}
-                    {turn.status === undefined && (
-                      <p className="turn-status">
-                        <span className="thinking-dots" aria-hidden="true"><i /><i /><i /></span>
-                        处理中…
-                      </p>
-                    )}
-                    {turn.status === 'cancelled' && (
-                      <p className="turn-status">
-                        <Icon name="stop" />
-                        已停止
-                      </p>
-                    )}
-                    {turn.status === 'interrupted' && (
-                      <p className="turn-status">
-                        <Icon name="alert" />
-                        网关重启，任务已中断
-                        {turn === last && <button type="button" className="btn-sm" disabled={busy || !connected} onClick={() => onRetry(turn.start.turn)}>继续对话</button>}
-                      </p>
-                    )}
-                    {turn === last &&
-                      Object.values(mutations)
-                        .filter(
-                          change =>
-                            !events.some(event => event.type === 'mutation' && event.mutation.id === change.id),
-                        )
-                        .map(change => (
-                          <DiffCard key={change.id} mutation={change} undo={() => onUndo(change)} />
-                        ))}
-                  </div>
-                </article>
-              );
-            })}
-            {filter && filteredTurns.length === 0 && <p className="panel-empty">没有匹配「{filter}」的对话轮次</p>}
+            {filteredTurns.map(turn => <TurnItem
+              key={turn.start.turn}
+              turn={turn}
+              highlighted={highlightedTurn === turn.start.turn}
+              isLast={turn === last}
+              busy={turn === last && busy}
+              connected={turn === last && connected}
+              mutations={visibleMutations}
+              tickets={visibleTickets}
+              unattached={turn === last ? unattached : noMutations}
+              onUndo={onUndo}
+              onReviewTicket={onReviewTicket}
+              onResolveItem={onResolveItem}
+              onRetry={onRetry}
+            />)}
+            {searchStatus && <p className="muted" role="status">{searchStatus}</p>}
+            {query && filteredTurns.length === 0 && <p className="panel-empty">没有匹配「{filter}」的对话轮次</p>}
           </div>
         )}
       </section>
+      {away && <button type="button" className="back-to-bottom" onClick={() => {
+        follow.current = true;
+        setAway(false);
+        if (content.current) content.current.scrollTop = content.current.scrollHeight;
+      }}>回到底部</button>}
 
       <footer className="compose-area">
         <div className="compose-container">
-          {notice && (
-            <p role="alert" className="error">
-              {notice}
-            </p>
-          )}
           <form
             className="composer"
             onSubmit={event => {
@@ -561,7 +675,7 @@ export function ChatView({
                 {busy && (
                   <button
                     type="button"
-                    disabled={!draft.trim()}
+                    disabled={!connected || !draft.trim()}
                     onClick={event => onSend(event, 'steer')}
                   >
                     <Icon name="plus" />
@@ -569,7 +683,7 @@ export function ChatView({
                   </button>
                 )}
                 {busy && (
-                  <button type="button" className="danger" onClick={onCancel}>
+                  <button type="button" className="danger" disabled={!connected} onClick={onCancel}>
                     <Icon name="stop" />
                     停止
                   </button>

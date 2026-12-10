@@ -1,19 +1,21 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { readFileSync, statSync } from 'node:fs';
+import { lstatSync } from 'node:fs';
 import { isAbsolute, matchesGlob } from 'node:path';
+import { load } from 'sqlite-vec';
 import { z } from 'zod';
 import type { Config } from '../shared/config.js';
 import type { Privacy } from '../shared/protocol.js';
 import { higherPrivacy } from '../router/pii.js';
 import type { Scope } from '../router/network.js';
 import { embeddingIdentity } from '../router/embeddings.js';
-import { Workspace } from '../tools/workspace.js';
+import { FILE_LIMIT, Workspace } from '../tools/workspace.js';
 import { define, type Meta } from '../tools/tools.js';
 import { encodeMemory, tokens, type Embed } from './memories.js';
 import type { Store } from './store.js';
 
 type Mount = Config['vaults'][number];
-type Indexed = { id: string; rel_path: string; mtime_ms: number; sha256: string; privacy_level: Privacy };
+type Indexed = { id: string; rel_path: string; mtime_ms: number; sha256: string; privacy_level: Privacy;
+  size_bytes: number | null; rules_key: string | null };
 type Chunk = { id: string; mount_id: string; rel_path: string; heading: string; content: string; privacy_level: Privacy; };
 const projection = 'c.id,f.mount_id,f.rel_path,c.heading,c.content,c.privacy_level';
 const hash = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
@@ -52,6 +54,12 @@ export class Vaults {
   private embeddingModel: string | undefined;
 
   constructor(private store: Store, private config: Config, private home: string, private embed?: Embed) {
+    load(store.db);
+    store.db.exec(`CREATE TABLE IF NOT EXISTS vault_file_stats (
+      file_id TEXT PRIMARY KEY REFERENCES vault_files(id) ON DELETE CASCADE,
+      size_bytes INTEGER NOT NULL,
+      rules_key TEXT NOT NULL
+    )`);
     this.embeddingModel = embeddingIdentity(config);
   }
 
@@ -85,41 +93,70 @@ export class Vaults {
 
   private updateFiles(mount: Mount, vault: Workspace) {
     const db = this.store.db;
-    const prior = db.prepare<[string], Indexed>('SELECT id,rel_path,mtime_ms,sha256,privacy_level FROM vault_files WHERE mount_id=?')
+    const prior = db.prepare<[string], Indexed>(`SELECT f.id,rel_path,mtime_ms,sha256,privacy_level,size_bytes,rules_key
+      FROM vault_files f LEFT JOIN vault_file_stats s ON s.file_id=f.id WHERE f.mount_id=?`)
       .all(mount.id);
     const old = new Map(prior.map(row => [row.rel_path,row]));
+    const rules = JSON.stringify([vault.root,mount.privacy,this.config.privacy_rules,this.config.privacy_rules_sensitive]);
+    const rulesKey = hash(Buffer.from(rules));
+    const stats = db.prepare('INSERT OR REPLACE INTO vault_file_stats VALUES (?, ?, ?)');
     for (const rel of this.files(vault, mount)) {
       const row = old.get(rel);
+      let bytes: Buffer | null;
+      let mtime: number;
+      let size: number;
+      try {
+        const path = vault.resolve(rel);
+        const before = lstatSync(path);
+        if (!before.isFile() || before.nlink !== 1 || before.size > FILE_LIMIT) continue;
+        mtime = before.mtimeMs;
+        size = before.size;
+        if (row?.mtime_ms === mtime && row.size_bytes === size && row.rules_key === rulesKey) {
+          old.delete(rel);
+          continue;
+        }
+        bytes = vault.readOptional(rel, FILE_LIMIT + 1);
+        const after = lstatSync(path);
+        if (!bytes || bytes.length !== size || bytes.length > FILE_LIMIT || !after.isFile() || after.nlink !== 1 ||
+          after.mtimeMs !== mtime || after.size !== size || after.ino !== before.ino || after.dev !== before.dev) continue;
+      } catch { continue; }
       old.delete(rel);
-      const mtime = statSync(vault.resolve(rel)).mtimeMs;
       const floor: Privacy = mount.privacy === 'STANDARD' ? 'PUBLIC' : mount.privacy;
       const pathPrivacy = vault.isPrivate(rel) ? 'STRICT_LOCAL' : vault.isSensitive(rel) ? 'SENSITIVE' : 'PUBLIC';
-      const bytes = readFileSync(vault.resolve(rel));
       const body = bytes.toString('utf8');
       const privacy = higherPrivacy(higherPrivacy(floor,pathPrivacy),
         vault.isPrivate(rel,body) ? 'STRICT_LOCAL' : vault.isSensitive(rel,body) ? 'SENSITIVE' : 'PUBLIC');
       const sha = hash(bytes);
       if (row?.sha256 === sha && row.privacy_level === privacy) {
-        if (mtime !== row.mtime_ms) db.prepare('UPDATE vault_files SET mtime_ms=? WHERE id=?').run(mtime,row.id);
+        this.store.transaction(() => {
+          if (mtime !== row.mtime_ms) db.prepare('UPDATE vault_files SET mtime_ms=? WHERE id=?').run(mtime,row.id);
+          stats.run(row.id, size, rulesKey);
+        });
         continue;
       }
-      db.transaction(() => {
+      this.store.transaction(() => {
         const id = row?.id ?? randomUUID();
         if (row) this.deleteChunks(id);
         db.prepare(`INSERT INTO vault_files VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
           mtime_ms=excluded.mtime_ms,sha256=excluded.sha256,privacy_level=excluded.privacy_level,indexed_at=excluded.indexed_at`)
           .run(id,mount.id,rel,mtime,sha,privacy,Date.now());
+        stats.run(id, size, rulesKey);
         const insert = db.prepare('INSERT INTO vault_chunks VALUES(?,?,?,?,?,?,?)');
         markdownChunks(body).forEach(({ heading,content },index) =>
           insert.run(randomUUID(),id,index,heading,content,tokens(heading+' '+content,true).join(' '),privacy));
-      })();
+      });
     }
-    db.transaction(() => {
-      for (const row of old.values()) {
-        this.deleteChunks(row.id);
-        db.prepare('DELETE FROM vault_files WHERE id=?').run(row.id);
+    if (old.size) this.removeFiles(old.values());
+  }
+
+  private removeFiles(rows: Iterable<{ id: string }>) {
+    this.store.transaction(() => {
+      const remove = this.store.db.prepare('DELETE FROM vault_files WHERE id=?');
+      for (const { id } of rows) {
+        this.deleteChunks(id);
+        remove.run(id);
       }
-    })();
+    });
   }
 
   private hasVectors() {
@@ -142,6 +179,15 @@ export class Vaults {
   }
 
   private async update() {
+    if (this.abort.signal.aborted) return;
+    const db = this.store.db;
+    const configured = this.config.vaults.map(mount => mount.id);
+    const stale = db.prepare<[string],{ id: string }>(`
+      SELECT id FROM vault_files WHERE mount_id NOT IN (SELECT value FROM json_each(?))
+    `).all(JSON.stringify(configured));
+    if (stale.length) this.removeFiles(stale);
+    for (const id of this.mounts.keys()) if (!configured.includes(id)) this.mounts.delete(id);
+    for (const id of this.warnings.keys()) if (!configured.includes(id)) this.warnings.delete(id);
     for (const mount of this.config.vaults) {
       if (this.abort.signal.aborted) return;
       try {
@@ -157,7 +203,6 @@ export class Vaults {
       }
     }
     if (!this.embed || !this.embeddingModel) return;
-    const db = this.store.db;
     const reusable = this.usableVectors();
     const found = db.prepare<[],Chunk>(`SELECT ${projection} FROM vault_chunks c JOIN vault_files f ON f.id=c.file_id
       ${reusable ? 'WHERE c.id NOT IN (SELECT chunk_id FROM vault_chunks_vec)' : ''}`).all()
@@ -169,10 +214,10 @@ export class Vaults {
       try { values = await this.embed({ privacy }, batch.map(row => row.content), this.abort.signal,'document'); }
       catch { return; }
       const dim = values[0]?.length;
-      if (!dim || dim > 8192 || values.length !== batch.length ||
-        values.some(row => row.length !== dim || row.some(number => !Number.isFinite(number)))) return;
+      if (this.abort.signal.aborted || !Array.isArray(values) || !dim || dim > 8192 || values.length !== batch.length ||
+        values.some(row => !Array.isArray(row) || row.length !== dim || row.some(number => !Number.isFinite(number)))) return;
       const key = this.embeddingModel + ':' + dim;
-      db.transaction(() => {
+      this.store.transaction(() => {
         const current = this.vectorSignature();
         if (!this.hasVectors() || current !== key) {
           db.exec(`DROP TABLE IF EXISTS vault_chunks_vec;
@@ -180,8 +225,14 @@ export class Vaults {
           db.prepare("INSERT OR REPLACE INTO memory_meta VALUES ('vault_embedding',?)").run(key);
         }
         const insert = db.prepare('INSERT INTO vault_chunks_vec VALUES (?,?)');
-        batch.forEach((row,index) => insert.run(row.id,JSON.stringify(values[index])));
-      })();
+        const exists = db.prepare('SELECT 1 FROM vault_chunks WHERE id=?');
+        const remove = db.prepare('DELETE FROM vault_chunks_vec WHERE chunk_id=?');
+        batch.forEach((row,index) => {
+          if (!exists.get(row.id)) return;
+          remove.run(row.id);
+          insert.run(row.id,JSON.stringify(values[index]));
+        });
+      });
     }
   }
 
@@ -200,6 +251,11 @@ export class Vaults {
     exact.forEach(rank);
     if (this.embed && this.mounts.size && this.usableVectors()) try {
       const [vector] = await this.embed(scope,[query],signal,'query');
+      signal.throwIfAborted();
+      const signature = this.vectorSignature();
+      const dimension = Number(signature?.slice((signature.lastIndexOf(':') ?? -1) + 1));
+      if (!Array.isArray(vector) || !dimension || vector.length !== dimension ||
+        vector.some(number => !Number.isFinite(number))) throw new Error('Vault Embedding 返回了无效的向量');
       const rows = db.prepare<[string],{chunk_id:string;distance:number}>(
         'SELECT chunk_id,distance FROM vault_chunks_vec WHERE embedding MATCH ? AND k=30 ORDER BY distance').all(JSON.stringify(vector));
       const chunk = db.prepare<[string],Chunk>(`SELECT ${projection} FROM vault_chunks c JOIN vault_files f ON f.id=c.file_id WHERE c.id=?`);

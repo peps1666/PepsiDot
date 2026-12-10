@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Icon } from './icons.js';
 
-type Api = (path: string, method?: string, body?: object) => Promise<any>;
+import { useLifetime } from './hooks/use-lifetime.js';
+import { errorMessage, type Api } from './lib/api.js';
 export type MailDigest = {
   id:string; account_id:string; from_addr:string; subject:string; received_at:number; privacy_level:string;
   urgency:'low'|'normal'|'urgent'; category:string; title:string; summary:string[]; action_items:string[];
@@ -36,7 +37,7 @@ export function MailDetails({ digest }: { digest: MailDigest }) {
 }
 
 export function AppsPanel({ api, revision, onFollow, desktop, onDesktop }: {
-  api:Api; revision:number; onFollow:(id:string) => Promise<void>; desktop:boolean; onDesktop:() => void;
+  api:Api; revision:number; onFollow:(id:string, signal?: AbortSignal) => Promise<void>; desktop:boolean; onDesktop:() => void;
 }) {
   const [apps,setApps] = useState<Partial<Record<Kind,AppItem[]>>>({});
   const [digests,setDigests] = useState<MailDigest[]>([]);
@@ -47,29 +48,76 @@ export function AppsPanel({ api, revision, onFollow, desktop, onDesktop }: {
   const [account,setAccount] = useState('');
   const [urgency,setUrgency] = useState('');
   const [category,setCategory] = useState('');
-  const refresh = async () => {
-    const [data,mail] = await Promise.all([api('/api/apps'),api('/api/mail/digests?limit=200')]);
-    setApps(data); setDigests(mail);
-  };
+  const [valuableOnly, setValuableOnly] = useState(true);
+  const valuableFilter = useRef(true);
+  const [keyword, setKeyword] = useState('');
+  const lifetime = useLifetime();
+  const inFlight = useRef<{ key: boolean; request: Promise<void>; controller: AbortController } | undefined>(undefined);
+  const refresh = useCallback(() => {
+    if (document.hidden || lifetime.current.signal.aborted) return Promise.resolve();
+    const valuableOnly = valuableFilter.current;
+    if (inFlight.current?.key === valuableOnly) return inFlight.current.request;
+    inFlight.current?.controller.abort();
+    const controller = new AbortController();
+    const { signal } = controller;
+    const request = Promise.all([
+      api('/api/apps', 'GET', undefined, signal),
+      api('/api/mail/digests?limit=200&valuableOnly=' + Number(valuableOnly), 'GET', undefined, signal),
+    ]).then(([data, mail]) => {
+      if (signal.aborted) return;
+      setApps(data);
+      setDigests(mail);
+      setError('');
+    }).catch(err => {
+      if (!signal.aborted) setError(errorMessage(err));
+    }).finally(() => {
+      if (inFlight.current?.controller === controller) inFlight.current = undefined;
+    });
+    inFlight.current = { key: valuableOnly, request, controller };
+    return request;
+  }, [api, lifetime]);
+
   useEffect(() => {
-    const update = () => void refresh().catch(error => setError(error.message));
-    update();
-    const timer = setInterval(update,5000);
-    return () => clearInterval(timer);
-  },[api,revision]);
+    const update = () => void refresh();
+    const timer = setInterval(update, 5000);
+    document.addEventListener('visibilitychange', update);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', update);
+    };
+  }, [refresh]);
+  useEffect(() => {
+    void refresh();
+  }, [refresh, revision, valuableOnly]);
+  useEffect(() => () => inFlight.current?.controller.abort(), []);
+
   const check = async (kind: Kind, id: string, action: 'test'|'sync') => {
     const key = kind + ':' + id;
-    setWorking(previous => ({ ...previous,[key]:true }));
+    const { signal } = lifetime.current;
+    setWorking(previous => ({ ...previous, [key]: true }));
     setError('');
     try {
-      const response = await api('/api/apps/' + kind + '/' + encodeURIComponent(id) + '/' + action,'POST');
-      setChecks(previous => ({ ...previous,[key]:response }));
+      const response = await api('/api/apps/' + kind + '/' + encodeURIComponent(id) + '/' + action, 'POST', undefined, signal);
+      if (signal.aborted) return;
+      setChecks(previous => ({ ...previous, [key]: response }));
+      await inFlight.current?.request;
       await refresh();
-    } catch (error) { setError(String(error)); }
-    finally { setWorking(previous => ({ ...previous,[key]:false })); }
+    } catch (err) {
+      if (!signal.aborted) setError(errorMessage(err));
+    } finally {
+      if (!signal.aborted) setWorking(previous => ({ ...previous, [key]: false }));
+    }
   };
+  const follow = async (id: string) => {
+    const { signal } = lifetime.current;
+    setError('');
+    try { await onFollow(id, signal); }
+    catch (err) { if (!signal.aborted) setError(errorMessage(err)); }
+  };
+  const query = keyword.trim().toLowerCase();
   const filtered = digests.filter(item =>
-    (!account || item.account_id===account) && (!urgency || item.urgency===urgency) && (!category || item.category===category));
+    (!account || item.account_id === account) && (!urgency || item.urgency === urgency) && (!category || item.category === category) &&
+    (!query || [item.subject, item.title, item.from_addr, ...item.summary, ...item.action_items].some(text => text.toLowerCase().includes(query))));
   return <section className="apps-panel page-scroll" aria-label="已连接应用">
     <div className="page-inner">
       <header className="page-banner">
@@ -114,6 +162,17 @@ export function AppsPanel({ api, revision, onFollow, desktop, onDesktop }: {
           </section>)}
         </> : <>
           <div className="panel-toolbar apps-filter-bar">
+            <label className="check-field">
+              <input type="checkbox" checked={valuableOnly} onChange={event => {
+                valuableFilter.current = event.target.checked;
+                setValuableOnly(event.target.checked);
+                setCategory('');
+              }} />
+              仅有效摘要
+            </label>
+            <div className="search-field"><Icon name="search" />
+              <input aria-label="搜索邮件摘要" placeholder="搜索邮件摘要…" value={keyword} onChange={event => setKeyword(event.target.value)} />
+            </div>
             <select className="ui-select" aria-label="按邮箱筛选" value={account} onChange={e => setAccount(e.target.value)}>
               <option value="">全部邮箱</option>{apps.mail?.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
             </select>
@@ -131,7 +190,7 @@ export function AppsPanel({ api, revision, onFollow, desktop, onDesktop }: {
             </div></header>
             <MailDetails digest={item} />
             <footer className="apps-controls app-card-actions">
-              <button type="button" onClick={() => void onFollow(item.id).catch(error => setError(error.message))}><Icon name="arrow" /> 转入对话跟进</button>
+              <button type="button" onClick={() => void follow(item.id)}><Icon name="arrow" /> 转入对话跟进</button>
             </footer>
           </article>)}
           {!filtered.length && <p className="panel-empty">暂无符合条件的邮件摘要</p>}

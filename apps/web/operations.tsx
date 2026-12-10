@@ -1,7 +1,10 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
 import { Icon } from './icons.js';
 
-export type Api = (path: string, method?: string, payload?: object) => Promise<any>;
+import { CopyButton } from './components/copy-button.js';
+import { Modal } from './components/modal.js';
+import { useLifetime } from './hooks/use-lifetime.js';
+import { ApiError, errorMessage, type Api } from './lib/api.js';
 
 type Job = {
   id: string;
@@ -48,6 +51,21 @@ const jobStates: Record<string, { label: string; tone: string }> = {
   waiting_network: { label: '等待联网', tone: 'amber' },
   completed: { label: '已完成', tone: 'green' },
 };
+
+function localDateTime(timestamp: number) {
+  const date = new Date(timestamp);
+  return new Date(timestamp - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 19);
+}
+
+function offsetDateTime(value: string) {
+  const date = new Date(value);
+  if (!Number.isFinite(+date) || !localDateTime(+date).startsWith(value)) {
+    throw new Error('请选择有效的本地时间');
+  }
+  const offset = -date.getTimezoneOffset();
+  const pad = (number: number) => String(number).padStart(2, '0');
+  return localDateTime(+date) + (offset < 0 ? '-' : '+') + pad(Math.floor(Math.abs(offset) / 60)) + ':' + pad(Math.abs(offset) % 60);
+}
 
 const money = (usd: number) => '$' + usd.toFixed(4);
 
@@ -107,24 +125,52 @@ export function SchedulePanel({ api }: { api: Api }) {
   const [kind, setKind] = useState<'cron' | 'once'>('cron');
   const [notifications, setNotifications] = useState<{ id: string; createdAt: number; text: string }[]>([]);
 
-  const refresh = async () => {
-    const [nextJobs, nextNotifications] = await Promise.all([api('/api/schedule'), api('/api/notifications')]);
+  const [failure, setFailure] = useState('');
+  const [confirmation, setConfirmation] = useState<{ text: string; run: () => Promise<void> }>();
+  const [working, setWorking] = useState(false);
+  const lock = useRef(false);
+  const lifetime = useLifetime();
+
+  const refresh = async (signal: AbortSignal) => {
+    const [nextJobs, nextNotifications] = await Promise.all([
+      api('/api/schedule', 'GET', undefined, signal),
+      api('/api/notifications', 'GET', undefined, signal),
+    ]);
+    if (signal.aborted) return;
     setJobs(nextJobs);
     setNotifications(nextNotifications);
+    setFailure('');
   };
 
-  const report = (error: unknown) => setNotice(error instanceof Error ? error.message : String(error));
+  const run = async (operation: (signal: AbortSignal) => Promise<void>) => {
+    if (lock.current) return;
+    const { signal } = lifetime.current;
+    lock.current = true;
+    setWorking(true);
+    setFailure('');
+    setNotice('');
+    setConfirmation(undefined);
+    try {
+      await operation(signal);
+      if (!signal.aborted) await refresh(signal);
+    } catch (error) {
+      if (!signal.aborted) setFailure(errorMessage(error));
+    } finally {
+      lock.current = false;
+      if (!signal.aborted) setWorking(false);
+    }
+  };
 
   useEffect(() => {
-    void refresh().catch(report);
-  }, []);
+    const { signal } = lifetime.current;
+    void refresh(signal).catch(error => { if (!signal.aborted) setFailure(errorMessage(error)); });
+  }, [api]);
 
-  const save = async (event: FormEvent<HTMLFormElement>) => {
+  const save = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const form = new FormData(event.currentTarget);
     const l2 = form.has('allowL2');
-    if (l2 && !window.confirm('确认此后台任务可以发起手机 L2 审批？')) return;
-    try {
+    const submit = () => run(async signal => {
       await api('/api/schedule', 'POST', {
         confirmL2: l2,
         job: {
@@ -135,7 +181,7 @@ export function SchedulePanel({ api }: { api: Api }) {
           timezone: field(form, 'timezone'),
           ...(kind === 'cron'
             ? { cron_expr: field(form, 'when') }
-            : { next_run_at: Date.parse(field(form, 'when')) }),
+            : { next_run_at: offsetDateTime(field(form, 'when')) }),
           target_channel: field(form, 'channel'),
           requires_network: form.has('network'),
           allow_l2_approval: l2,
@@ -144,30 +190,37 @@ export function SchedulePanel({ api }: { api: Api }) {
           misfire_policy: field(form, 'misfire'),
           catchup_window_sec: Number(field(form, 'window')) * 60,
         },
-      });
+      }, signal);
+      if (signal.aborted) return;
       setEdit(undefined);
       setShowForm(false);
       setNotice('已保存任务');
-      await refresh();
-    } catch (error) {
-      report(error);
-    }
+    });
+    if (l2) setConfirmation({ text: '允许此后台任务发起手机 L2 审批？', run: submit });
+    else void submit();
   };
 
-  const action = async (id: string, mode: 'pause' | 'delete') => {
-    try {
-      const result = await api(
-        '/api/schedule/' + id + (mode === 'pause' ? '/pause' : ''),
-        mode === 'pause' ? 'POST' : 'DELETE',
-      );
-      setNotice(
-        result.paused || result.removed ? (mode === 'pause' ? '已暂停' : '已删除') : '未找到可操作的任务',
-      );
-      await refresh();
-    } catch (error) {
-      report(error);
+  const action = (job: Job, mode: 'pause' | 'resume' | 'delete') => run(async signal => {
+    const path = '/api/schedule/' + encodeURIComponent(job.id);
+    if (mode === 'resume') {
+      try {
+        const result = await api(path + '/resume', 'POST', undefined, signal);
+        if (result?.resumed === false) throw new Error('未找到可恢复的任务');
+      } catch (error) {
+        if (!(error instanceof ApiError) || error.status !== 404 || signal.aborted) throw error;
+        await api('/api/schedule', 'POST', {
+          confirmL2: Boolean(job.allow_l2_approval),
+          job: { ...job, allow_l2_approval: Boolean(job.allow_l2_approval), requires_network: Boolean(job.requires_network) },
+        }, signal);
+      }
+    } else {
+      const result = mode === 'pause'
+        ? await api(path + '/pause', 'POST', undefined, signal)
+        : await api(path, 'DELETE', undefined, signal);
+      if (!result.paused && !result.removed) throw new Error('未找到可操作的任务');
     }
-  };
+    if (!signal.aborted) setNotice({ pause: '已暂停', resume: '已恢复', delete: '已删除' }[mode]);
+  });
 
   return (
     <div className="page-scroll">
@@ -175,7 +228,7 @@ export function SchedulePanel({ api }: { api: Api }) {
         <div className="page-banner">
           <p>配置 Cron 周期任务、一次性日程与后台巡检通知，支持断网补偿与权限上限控制。</p>
           <div className="row-actions">
-            <button type="button" onClick={() => void refresh().catch(report)}>
+            <button type="button" disabled={working} onClick={() => void run(async () => {})}>
               <Icon name="refresh" />
               刷新
             </button>
@@ -194,6 +247,7 @@ export function SchedulePanel({ api }: { api: Api }) {
           </div>
         </div>
 
+        {failure && <p className="error" role="alert">{failure}</p>}
         {notice && (
           <p className="turn-banner neutral" role="status">
             <Icon name="bell" />
@@ -234,19 +288,20 @@ export function SchedulePanel({ api }: { api: Api }) {
                 </select>
               </label>
               <label className="field">
-                {kind === 'cron' ? 'Cron 表达式' : '时间（含时区）'}
+                {kind === 'cron' ? 'Cron 表达式' : '运行时间（浏览器时区）'}
                 <input
                   name="when"
+                  type={kind === 'once' ? 'datetime-local' : 'text'}
+                  step={kind === 'once' ? 1 : undefined}
                   required
                   key={kind}
                   defaultValue={
                     kind === 'cron'
                       ? (edit?.cron_expr ?? '30 8 * * *')
                       : edit
-                        ? new Date(edit.next_run_at).toISOString()
+                        ? localDateTime(edit.next_run_at)
                         : ''
                   }
-                  placeholder="2026-12-06T08:30:00+08:00"
                 />
               </label>
               <label className="field">
@@ -319,7 +374,7 @@ export function SchedulePanel({ api }: { api: Api }) {
               >
                 {edit ? '退出编辑' : '取消'}
               </button>
-              <button type="submit" className="primary">
+              <button type="submit" className="primary" disabled={working}>
                 {edit ? '保存任务' : '创建任务'}
               </button>
             </div>
@@ -374,11 +429,18 @@ export function SchedulePanel({ api }: { api: Api }) {
                             <Icon name="edit" />
                             编辑
                           </button>
-                          <button type="button" onClick={() => void action(job.id, 'pause')}>
-                            <Icon name="pause" />
-                            暂停
-                          </button>
-                          <button type="button" className="danger" onClick={() => void action(job.id, 'delete')}>
+                          {['active', 'waiting_network'].includes(job.status) && (
+                            <button type="button" disabled={working} onClick={() => void action(job, 'pause')}>
+                              <Icon name="pause" /> 暂停
+                            </button>
+                          )}
+                          {job.status === 'paused' && (
+                            <button type="button" disabled={working} onClick={() => void action(job, 'resume')}>启用/恢复</button>
+                          )}
+                          <button type="button" className="danger" disabled={working} onClick={() => setConfirmation({
+                            text: `删除定时任务「${job.name}」？`,
+                            run: () => action(job, 'delete'),
+                          })}>
                             <Icon name="trash" />
                             删除
                           </button>
@@ -410,6 +472,13 @@ export function SchedulePanel({ api }: { api: Api }) {
             )}
           </section>
         </div>
+        {confirmation && <Modal title="确认操作" icon="alert" tone="amber" close={() => setConfirmation(undefined)}>
+          <p>{confirmation.text}</p>
+          <footer className="dialog-actions">
+            <button type="button" autoFocus onClick={() => setConfirmation(undefined)}>取消</button>
+            <button type="button" className="primary" onClick={() => void confirmation.run()}>确认</button>
+          </footer>
+        </Modal>}
       </div>
     </div>
   );
@@ -444,46 +513,52 @@ export function TracePanel({ api }: { api: Api }) {
   const [budget, setBudget] = useState<Report>();
   const [detail, setDetail] = useState<Trace & { prompts: unknown[]; steps: unknown[]; memories: string[] }>();
   const [failure, setFailure] = useState('');
-  const [selection, setSelection] = useState<{ turnId: string }>();
-
-  const load = () => {
-    setFailure('');
-    void Promise.all([api('/api/traces'), api('/api/budget')])
-      .then(([nextTraces, nextBudget]: [Trace[], Report]) => {
-        setTraces(nextTraces);
-        setBudget(nextBudget);
-        if (nextTraces.length > 0 && !selection) {
-          setSelection({ turnId: nextTraces[0].turn_id });
-        }
-      })
-      .catch(error => setFailure(error.message));
-  };
+  const [selection, setSelection] = useState<string>();
+  const [refresh, setRefresh] = useState(0);
+  const [query, setQuery] = useState('');
+  const [loadingDetail, setLoadingDetail] = useState(false);
+  const [detailError, setDetailError] = useState('');
 
   useEffect(() => {
-    load();
-  }, []);
+    const controller = new AbortController();
+    const { signal } = controller;
+    void Promise.all([
+      api<Trace[]>('/api/traces', 'GET', undefined, signal),
+      api<Report>('/api/budget', 'GET', undefined, signal),
+    ]).then(([nextTraces, nextBudget]) => {
+      if (signal.aborted) return;
+      setTraces(nextTraces);
+      setBudget(nextBudget);
+      setFailure('');
+      setSelection(current => nextTraces.some(trace => trace.turn_id === current) ? current : nextTraces[0]?.turn_id);
+    }).catch(error => { if (!signal.aborted) setFailure(errorMessage(error)); });
+    return () => controller.abort();
+  }, [api, refresh]);
 
   useEffect(() => {
     if (!selection) return;
-    let active = true;
-    void api('/api/traces/' + selection.turnId)
-      .then(result => {
-        if (active) setDetail(result);
-      })
-      .catch(error => {
-        if (active) setFailure(error.message);
-      });
-    return () => {
-      active = false;
-    };
-  }, [api, selection]);
+    const controller = new AbortController();
+    const { signal } = controller;
+    setLoadingDetail(true);
+    setDetailError('');
+    void api('/api/traces/' + selection, 'GET', undefined, signal)
+      .then(result => { if (!signal.aborted) setDetail(result); })
+      .catch(error => { if (!signal.aborted) setDetailError(errorMessage(error)); })
+      .finally(() => { if (!signal.aborted) setLoadingDetail(false); });
+    return () => controller.abort();
+  }, [api, selection, refresh]);
+
+  const term = query.trim().toLowerCase();
+  const filtered = traces.filter(trace =>
+    [trace.session, trace.privacy, trace.slot, trace.session === 'main' ? '主会话' : '']
+      .some(value => value.toLowerCase().includes(term)));
 
   return (
     <div className="page-scroll">
       <div className="page-inner">
         <div className="page-banner">
           <p>实时追踪模型路由成本、预算冻结状态与脱敏后的回合执行链路。</p>
-          <button type="button" onClick={load}>
+          <button type="button" onClick={() => setRefresh(value => value + 1)}>
             <Icon name="refresh" />
             刷新数据
           </button>
@@ -546,17 +621,20 @@ export function TracePanel({ api }: { api: Api }) {
           <span className="pill neutral">{traces.length}</span>
         </h3>
 
-        {traces.length > 0 ? (
+        <div className="search-field trace-search"><Icon name="search" />
+          <input aria-label="搜索 Trace" placeholder="按会话、隐私等级或模型槽搜索…" value={query} onChange={event => setQuery(event.target.value)} />
+        </div>
+        {filtered.length > 0 ? (
           <div className="trace-workspace">
             <ul className="trace-list">
-              {traces.map(trace => (
+              {filtered.map(trace => (
                 <li key={trace.turn_id}>
                   <button
                     type="button"
-                    aria-pressed={selection?.turnId === trace.turn_id}
+                    aria-pressed={selection === trace.turn_id}
                     onClick={() => {
                       setFailure('');
-                      setSelection({ turnId: trace.turn_id });
+                      setSelection(trace.turn_id);
                     }}
                   >
                     <span className="trace-row-top">
@@ -580,8 +658,11 @@ export function TracePanel({ api }: { api: Api }) {
               ))}
             </ul>
 
-            {detail && detail.turn_id === selection?.turnId ? (
+            {loadingDetail ? <p role="status">正在加载回合记录…</p>
+              : detailError ? <p className="error" role="alert">{detailError}</p>
+                : detail && detail.turn_id === selection ? (
               <section className="trace-detail">
+                <CopyButton label="复制 Trace" text={JSON.stringify(detail, null, 2)} />
                 <section>
                   <h4>
                     <Icon name="memory" />
@@ -609,7 +690,7 @@ export function TracePanel({ api }: { api: Api }) {
             )}
           </div>
         ) : (
-          <p className="panel-empty">暂无回合记录</p>
+          <p className="panel-empty">{term ? '暂无匹配的回合记录' : '暂无回合记录'}</p>
         )}
       </div>
     </div>

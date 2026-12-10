@@ -1,5 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { Icon } from '../icons.js';
+import { api, errorMessage } from '../lib/api.js';
+import { useLifetime } from '../hooks/use-lifetime.js';
 
 export type ProfileName = 'SOUL.md' | 'USER.md';
 
@@ -10,42 +12,54 @@ const descriptions: Record<ProfileName, string> = {
 
 export function ProfileView({
   name,
-  initialText,
-  onSave,
+  onDirty,
 }: {
   name: ProfileName;
-  initialText: string;
-  onSave: (name: ProfileName, text: string) => Promise<void>;
+  onDirty: (dirty: boolean) => void;
 }) {
-  const [text, setText] = useState(initialText);
-  const [savedText, setSavedText] = useState(initialText);
+  const lifetime = useLifetime();
+  const [text, setText] = useState('');
+  const [savedText, setSavedText] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [loaded, setLoaded] = useState(false);
   const [saving, setSaving] = useState(false);
   const [status, setStatus] = useState('');
   const [error, setError] = useState('');
 
   useEffect(() => {
-    setText(initialText);
-    setSavedText(initialText);
-    setStatus('');
-    setError('');
-  }, [name, initialText]);
+    const controller = new AbortController();
+    void api<Partial<Record<ProfileName, string>>>('/api/profiles', 'GET', undefined, controller.signal)
+      .then(profiles => {
+        if (controller.signal.aborted) return;
+        setText(profiles[name] ?? '');
+        setSavedText(profiles[name] ?? '');
+        setLoaded(true);
+        setError('');
+      })
+      .catch(err => { if (!controller.signal.aborted) setError(errorMessage(err)); })
+      .finally(() => { if (!controller.signal.aborted) setLoading(false); });
+    return () => controller.abort();
+  }, [name]);
 
   const dirty = text !== savedText;
 
   const submit = async (event?: FormEvent) => {
     event?.preventDefault();
-    if (saving) return;
+    if (saving || !loaded || !dirty) return;
+    const { signal } = lifetime.current;
     setSaving(true);
     setError('');
     setStatus('');
     try {
-      await onSave(name, text);
+      await api('/api/profiles/' + name, 'PUT', { text }, signal);
+      if (signal.aborted) return;
       setSavedText(text);
+      onDirty(false);
       setStatus('已保存到本地画像，下一轮对话自动生效');
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (!signal.aborted) setError(errorMessage(err));
     } finally {
-      setSaving(false);
+      if (!signal.aborted) setSaving(false);
     }
   };
 
@@ -66,11 +80,12 @@ export function ProfileView({
             <span>{status}</span>
           </p>
         )}
-        <form className="profile-card" onSubmit={event => void submit(event)}>
+        {loading && <p role="status">正在加载画像…</p>}
+        <form className="profile-card" aria-busy={loading} onSubmit={event => void submit(event)}>
           <div className="profile-card-bar">
             <div className="profile-meta">
               <span className={`pill ${dirty ? 'amber' : 'green'}`}>
-                {dirty ? '未保存修改' : '已同步'}
+                {loading ? '加载中' : dirty ? '未保存修改' : loaded ? '已同步' : '加载失败'}
               </span>
               <span>{text.length.toLocaleString()} / 24,000 字符</span>
             </div>
@@ -82,6 +97,7 @@ export function ProfileView({
                   disabled={saving}
                   onClick={() => {
                     setText(savedText);
+                    onDirty(false);
                     setStatus('');
                   }}
                 >
@@ -89,7 +105,7 @@ export function ProfileView({
                   还原更改
                 </button>
               )}
-              <button type="submit" className="primary btn-sm" disabled={saving || !dirty}>
+              <button type="submit" className="primary btn-sm" disabled={saving || !dirty || !loaded}>
                 <Icon name="check" />
                 {saving ? '保存中…' : '保存'}
               </button>
@@ -99,8 +115,10 @@ export function ProfileView({
             className="profile-editor"
             aria-label={name + ' 内容'}
             value={text}
+            disabled={!loaded || saving}
             onChange={event => {
               setText(event.target.value);
+              onDirty(event.target.value !== savedText);
               if (status) setStatus('');
             }}
             onKeyDown={event => {

@@ -65,6 +65,16 @@ function modelMessages(messages: Message[]): ModelMessage[] {
   return mapped;
 }
 
+function estimateInput(messages: Message[], tools: Generation['tools']) {
+  const serialized = JSON.stringify([modelMessages(messages), tools]);
+  const parts = serialized.match(/[a-zA-Z]+|[0-9]+|[^\x00-\x7f]|[\x00-\x7f]/gu) ?? [];
+  return 16 + messages.length * 8 + parts.reduce((sum, part) => {
+    if (/^[a-zA-Z0-9]/.test(part)) return sum + Math.ceil(part.length / 2);
+    if (part.length === 2) return sum + 4;
+    return sum + (part.charCodeAt(0) > 127 ? 2 : 1);
+  }, 0);
+}
+
 export class SdkModelRouter implements ModelRouter {
   private verified = new WeakMap<Scope, Set<string>>();
 
@@ -102,6 +112,7 @@ export class SdkModelRouter implements ModelRouter {
           body: JSON.stringify({ model: candidate.model }),
           signal: deadline(),
         });
+        if (!response.ok) await response.body?.cancel();
         const model = response.ok ? await response.json() as Record<string, unknown> : undefined;
         if (!model?.model_info || model.remote_host || model.remote_model) {
           throw new Error('Ollama 未提供可用的本地模型');
@@ -150,17 +161,33 @@ export class SdkModelRouter implements ModelRouter {
       const price = isLocal ? undefined : this.config.pricing[`${candidate.provider}:${candidate.model}`] ?? this.config.pricing[candidate.model];
       const messages = isLocal ? request.messages : masked;
       let hold: Awaited<ReturnType<BudgetLedger['reserve']>> | undefined;
-      let started = false;
+      let received = false;
       let visible = false;
+      let usage: Parameters<BudgetLedger['settle']>[2];
+      const observe = (tokens?: { inputTokens?: number; outputTokens?: number; cachedInputTokens?: number }) => {
+        if (!tokens) return;
+        received ||= (tokens.inputTokens ?? 0) > 0 || (tokens.outputTokens ?? 0) > 0;
+        if (tokens.inputTokens !== undefined && tokens.outputTokens !== undefined) {
+          usage = { input: tokens.inputTokens, output: tokens.outputTokens, cached: tokens.cachedInputTokens ?? 0 };
+        }
+      };
+      const settle = () => {
+        const reservation = hold;
+        hold = undefined;
+        if (!reservation) return;
+        if (received) {
+          const usd = this.ledger!.settle(reservation, price, usage);
+          scope.onUsage?.(usd);
+        } else this.ledger!.release(reservation.id);
+      };
       try {
         const model = await this.model(scope, candidate, request.signal, request.purpose);
         hold = await this.ledger?.reserve({ turn: scope.turn, slot, priority: scope.priority ?? 'P0', provider: candidate.provider,
-          model: candidate.model, price, estimatedInput: Buffer.byteLength(JSON.stringify([messages,request.tools])),
+          model: candidate.model, price, estimatedInput: isLocal ? 0 : estimateInput(messages, request.tools),
           maxOutput, signal: request.signal });
         const tools = Object.fromEntries(Object.entries(request.tools).map(([name, spec]) =>
           [name, tool({ description: spec.description, inputSchema: jsonSchema(spec.schema) })]));
         scope.trace?.({ slot, provider: candidate.provider, model: candidate.model, messages: masked });
-        started = true;
         const result = streamText({
           model,
           system: messages.filter(message => message.role === 'system').map(message => message.text).join('\n\n'),
@@ -175,25 +202,28 @@ export class SdkModelRouter implements ModelRouter {
           if (event.type === 'error') throw event.error;
           if (event.type === 'abort') throw new Error('模型流已中断');
           if (event.type === 'text-delta') {
-            visible = true;
+            visible ||= event.text.length > 0;
+            received ||= visible;
             text += event.text;
             request.onText(event.text);
           }
           if (event.type === 'tool-call') {
+            received = true;
             calls.push({ id: event.toolCallId, name: event.toolName, input: event.input });
           }
+          if (event.type === 'tool-input-delta' || event.type === 'reasoning-delta') received = true;
+          if (event.type === 'finish-step') observe(event.usage);
+          if (event.type === 'finish') observe(event.totalUsage);
         }
         request.signal.throwIfAborted();
         if (hold) {
-          const usage = await result.usage;
-          const usd = this.ledger!.settle(hold, price, usage.inputTokens !== undefined && usage.outputTokens !== undefined ?
-            { input: usage.inputTokens, output: usage.outputTokens, cached: usage.cachedInputTokens ?? 0 } : undefined);
-          scope.onUsage?.(usd);
+          try { observe(await result.usage); }
+          catch (error) { if (!received) throw error; }
+          settle();
         }
         return { text, calls };
       } catch (error) {
-        if (hold && started) scope.onUsage?.(this.ledger!.settle(hold, price));
-        else if (hold) this.ledger!.release(hold.id);
+        settle();
         request.signal.throwIfAborted();
         if (error instanceof BudgetError) {
           denied = error;

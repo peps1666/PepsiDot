@@ -2,6 +2,15 @@ import type { Embed } from '../memory/memories.js';
 import { localEndpoint, type Config } from '../shared/config.js';
 import { compatibleConnection, type OutboundNetworkAuditor } from './network.js';
 
+function validateVectors(vectors: unknown, count: number): number[][] {
+  if (!Array.isArray(vectors) || vectors.length !== count || vectors.some(vector =>
+    !Array.isArray(vector) || !vector.length || vector.length !== vectors[0].length ||
+    vector.some(value => !Number.isFinite(value)))) {
+    throw new Error('Embedding 返回了无效的向量');
+  }
+  return vectors;
+}
+
 export function ollamaEmbeddings(config: Config, network: OutboundNetworkAuditor): Embed {
   return ollamaEmbed({ url: config.ollama.url, model: config.ollama.embedding_model, allow_private_lan: false }, network);
 }
@@ -19,6 +28,7 @@ function ollamaEmbed(backend: Omit<Extract<Config['local_embedding'], { provider
         method: 'POST', headers: { 'content-type': 'application/json' }, signal: deadline,
         body: JSON.stringify({ model }),
       });
+      if (!check.ok) await check.body?.cancel();
       const details = check.ok ? await check.json() as Record<string, unknown> : undefined;
       if (!details?.model_info || details.remote_host || details.remote_model) throw new Error('本机 Embedding 模型不可用');
       localModel = true;
@@ -34,8 +44,8 @@ function ollamaEmbed(backend: Omit<Extract<Config['local_embedding'], { provider
       signal: deadline,
       body: JSON.stringify({ model, input }),
     });
-    if (!response.ok) throw new Error('本地 Embedding 不可用');
-    return (await response.json()).embeddings;
+    if (!response.ok) { await response.body?.cancel(); throw new Error('本地 Embedding 不可用'); }
+    return validateVectors((await response.json())?.embeddings, texts.length);
   };
 }
 
@@ -62,11 +72,14 @@ export function localEmbeddings(config: Config, network: OutboundNetworkAuditor)
       body: JSON.stringify({ model: backend.model, input }),
     });
     if (!response.ok) { await response.body?.cancel(); throw new Error('本地 Embedding 不可用'); }
-    const { data } = await response.json() as { data: { index?: number; embedding: number[] }[] };
+    const data = (await response.json())?.data as { index?: number; embedding: number[] }[] | undefined;
+    if (!Array.isArray(data) || data.some(row => !row || typeof row !== 'object')) {
+      throw new Error('Embedding 返回了无效的向量列表');
+    }
     if (data.some(row => row.index !== undefined)) {
       data.sort((a, b) => (a.index ?? -1) - (b.index ?? -1));
       if (data.some((row, index) => row.index !== index)) throw new Error('Embedding 返回了无效的向量序号');
     }
-    return data.map(row => row.embedding);
+    return validateVectors(data.map(row => row.embedding), input.length);
   };
 }

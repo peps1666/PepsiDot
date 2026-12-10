@@ -9,5 +9,5 @@
     "outDir": "dist",
     "noEmitOnError": true
   },
-  "include": ["packages/**/*.ts", "apps/**/*.ts", "apps/**/*.tsx", "evals/**/*.ts"]
+  "include": ["packages/**/*.ts", "apps/gateway/**/*.ts", "apps/cli/**/*.ts"]
 }

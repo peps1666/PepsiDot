@@ -31,13 +31,14 @@ export async function parsePart(part: MessageStructureObject, source: Buffer) {
     .replace(/<[^>]*>/g,' ').replace(/&(?:nbsp|amp|lt|gt|quot|#39);/g, entity => ({
       '&nbsp;': ' ', '&amp;': '&', '&lt;': '<', '&gt;': '>', '&quot;': '"', '&#39;': "'",
     })[entity] ?? entity);
-  return Buffer.from(text).subarray(0,bodyLimit).toString('utf8').trim();
+  const bytes = Buffer.from(text);
+  return new TextDecoder().decode(bytes.subarray(0,bodyLimit), { stream: bytes.length > bodyLimit }).trim();
 }
 
 export class MailDigestEngine {
   constructor(private router: ModelRouter) {}
 
-  async generate(account: MailAccount, mail: MailInput, signal: AbortSignal): Promise<Digest & Pick<MailInput,'from'|'subject'>> {
+  async generate(account: MailAccount, mail: MailInput, signal: AbortSignal): Promise<Digest & Pick<MailInput,'from'|'subject'> & { privacy_level: MailAccount['privacy'] }> {
     const sender = mail.from.toLowerCase();
     const matches = (entries: string[]) => entries.some(entry => {
       const pattern = entry.trim().toLowerCase();
@@ -49,7 +50,7 @@ export class MailDigestEngine {
     const headers = { from:mail.from, subject:mail.subject };
     const metadata = privacy === 'SENSITIVE' ? vault.transform(headers) : headers;
     if (!vip && matches(account.ignore_senders)) {
-      return { ...metadata, is_valuable:false, urgency:'low', category:'filtered', title:'', summary:[], action_items:[] };
+      return { ...metadata, privacy_level:account.privacy, is_valuable:false, urgency:'low', category:'filtered', title:'', summary:[], action_items:[] };
     }
     const searchable = (mail.subject + '\n' + mail.body).toLowerCase();
     const matchedIgnoreKeywords = account.ignore_keywords.filter(word => searchable.includes(word.toLowerCase()));
@@ -63,8 +64,9 @@ export class MailDigestEngine {
     });
     if (result.calls.length) throw new Error('邮件摘要模型返回了工具调用');
     const output = digestSchema.parse(JSON.parse(result.text.trim().replace(/^```(?:json)?\s*|\s*```$/gi,'')));
+    // The account policy governs storage and delivery even when inference upgrades its scope.
     const digest = privacy === 'SENSITIVE' ? vault.transform(output) :
       privacy === 'PUBLIC' ? vault.transform(output,true) : output;
-    return { ...metadata, ...digest, ...(vip && { is_valuable:true, urgency:'urgent' as const }) };
+    return { ...metadata, ...digest, privacy_level:account.privacy, ...(vip && { is_valuable:true, urgency:'urgent' as const }) };
   }
 }
