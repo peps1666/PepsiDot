@@ -34,6 +34,7 @@ export function encodeMemory(value: unknown) {
 
 export class Memories {
   private embeddingChecked = false;
+  private rebuilding?: Promise<void>;
   constructor(private store: Store, private model: string | undefined, private embed?: Embed) {
     load(store.db);
   }
@@ -46,6 +47,29 @@ export class Memories {
     return query ? this.lexical(query) : this.store.db.prepare<[], MemoryRecord>(
       `SELECT ${columns} FROM memories ORDER BY updated_at DESC`,
     ).all();
+  }
+
+  stats() {
+    const db = this.store.db;
+    const totals = { total: 0, active: 0, superseded: 0, archived: 0 };
+    const byKind: Record<string, number> = {};
+    const byPrivacy: Record<string, number> = {};
+    const rows = db.prepare<[], Pick<MemoryRecord, 'kind' | 'privacy_level' | 'status'> & { count: number }>(`
+      SELECT kind, privacy_level, status, count(*) AS count FROM memories GROUP BY kind, privacy_level, status
+    `).all();
+    for (const { kind, privacy_level, status, count } of rows) {
+      totals.total += count;
+      totals[status] += count;
+      byKind[kind] = (byKind[kind] ?? 0) + count;
+      byPrivacy[privacy_level] = (byPrivacy[privacy_level] ?? 0) + count;
+    }
+    const embeddingModel = this.getMeta('embedding_model') ?? this.model ?? null;
+    const embeddingDim = Number(this.getMeta('embedding_dim')) || null;
+    const vectorized = db.prepare("SELECT 1 FROM sqlite_master WHERE name='memories_vec'").get()
+      ? db.prepare<[], { count: number }>(`
+        SELECT count(*) AS count FROM memories_vec v JOIN memories m ON m.id=v.memory_id WHERE m.status='active'
+      `).get()!.count : 0;
+    return { ...totals, byKind, byPrivacy, embeddingModel, embeddingDim, vectorized, pendingVector: totals.active - vectorized };
   }
 
   private lexical(query: string) {
@@ -97,7 +121,13 @@ export class Memories {
     this.store.db.prepare('INSERT INTO memories_vec VALUES (?,?)').run(id, JSON.stringify(vector));
   }
 
-  async rebuild(signal: AbortSignal) {
+  rebuild(signal: AbortSignal) {
+    this.rebuilding ??= Promise.resolve().then(() => this.rebuildBatch(signal))
+      .finally(() => { this.rebuilding = undefined; });
+    return this.rebuilding;
+  }
+
+  private async rebuildBatch(signal: AbortSignal) {
     if (!this.embed || !this.model) return;
     const db = this.store.db;
     let dimension: number | undefined;
@@ -124,20 +154,29 @@ export class Memories {
     }
   }
 
-  async search(query: string, scope: Scope, signal: AbortSignal, upgrade: (privacy: Privacy) => void = () => {}) {
-    const lexical = this.lexical(query);
+  async search(query: string, scope: Scope, signal: AbortSignal, upgrade: (privacy: Privacy) => void = () => {},
+    touchAccess = true) {
     if (!this.store.db.prepare("SELECT 1 FROM memories WHERE status = 'active' LIMIT 1").get()) return [];
     const embeddings = await this.vector(scope, [query], signal, 'query');
     const nearest = embeddings ? this.store.db.prepare<[string], { memory_id: string; distance: number }>(
       'SELECT memory_id, distance FROM memories_vec WHERE embedding MATCH ? AND k = 30 ORDER BY distance',
     ).all(JSON.stringify(embeddings[0])).filter(row => row.distance <= maxCosineDistance) : [];
+    const lexical = this.lexical(query);
+    const records = new Map(lexical.map(row => [row.id, row]));
+    const missing = nearest.flatMap(({ memory_id }) => records.has(memory_id) ? [] : [memory_id]);
+    if (missing.length) {
+      const rows = this.store.db.prepare<string[], MemoryRecord>(`
+        SELECT ${columns} FROM memories WHERE status = 'active' AND id IN (${missing.map(() => '?').join(',')})
+      `).all(...missing);
+      for (const row of rows) records.set(row.id, row);
+    }
     const scores = new Map<string, number>();
     const bump = (id: string, i: number) => scores.set(id, (scores.get(id) ?? 0) + 1 / (61 + i));
     lexical.forEach((row, i) => bump(row.id, i));
     nearest.forEach((row, i) => bump(row.memory_id, i));
     const now = Date.now();
     const ranked = [...scores].flatMap(([id, rrf]) => {
-      const row = this.get(id);
+      const row = records.get(id);
       if (row?.status !== 'active') return [];
       // Normalize each rank contribution to [0, 1] so secondary signals cannot swamp relevance.
       const score = 61 * rrf + 0.005 * row.importance +
@@ -147,7 +186,7 @@ export class Memories {
     const top = ranked.slice(0, 8);
     if (top.some(row => row.privacy_level === 'STRICT_LOCAL')) upgrade('STRICT_LOCAL');
     else if (top.some(row => row.privacy_level === 'SENSITIVE')) upgrade('SENSITIVE');
-    if (top.length) this.store.transaction(() => {
+    if (touchAccess && top.length) this.store.transaction(() => {
       const hit = this.store.db.prepare('UPDATE memories SET access_count = access_count + 1,last_accessed_at = ? WHERE id = ?');
       for (const row of top) hit.run(now, row.id);
     });

@@ -6,7 +6,7 @@ import { higherPrivacy } from '../router/pii.js';
 import { define, type Meta, type ToolDefinition } from '../tools/tools.js';
 import { errorText, partitionTools, runTool, truncate } from './tool-execution.js';
 
-const readOnly = ['list_directory','read_file','memory_search','vault_search','vault_read','web_fetch'];
+const readOnly = ['list_directory','read_file','search_files','memory_search','vault_search','vault_read','web_fetch'];
 const schema = z.object({ tasks: z.array(z.object({ prompt:z.string().trim().min(1).max(4000),
   max_steps:z.number().int().min(1).max(8).default(8), timeout_ms:z.number().int().min(1).max(60_000).default(60_000),
 })).min(1).max(3) });

@@ -12,9 +12,11 @@ type Request = {
 const units = (usd: number) => Math.round(usd * 1_000_000_000);
 const roundedUp = (usd: number) => Math.ceil(usd * 1_000_000_000 - 0.00001) / 1_000_000_000;
 const actualCost = (price: Price, usage: Usage) => {
+  if (![usage.input, usage.output, usage.cached].every(value => Number.isFinite(value) && value >= 0)) return;
   const cached = Math.min(usage.input, usage.cached);
-  return ((usage.input - cached) * price.input_per_1m + usage.output * price.output_per_1m +
+  const cost = ((usage.input - cached) * price.input_per_1m + usage.output * price.output_per_1m +
     cached * (price.cached_input_per_1m ?? price.input_per_1m)) / 1_000_000;
+  return Number.isFinite(cost) && cost >= 0 ? cost : undefined;
 };
 
 export class BudgetError extends Error {}
@@ -105,9 +107,10 @@ export class BudgetLedger {
   }
 
   settle(hold: ReturnType<BudgetLedger['hold']>, price: Price | undefined, usage?: Usage) {
-    const usd = hold.local ? 0 : usage && price ? actualCost(price, usage) : hold.estimated;
+    const usd = hold.local ? 0 : (usage && price ? actualCost(price, usage) : undefined) ?? hold.estimated;
+    const tokens = (count = 0) => Number.isFinite(count) && count >= 0 ? count : 0;
     const { changes } = this.store.db.prepare(`UPDATE usage_ledger SET status='settled',input_tokens=?,output_tokens=?,cached_tokens=?,actual_usd=?
-      WHERE id=? AND status='reserved'`).run(usage?.input ?? 0, usage?.output ?? 0, usage?.cached ?? 0, usd, hold.id);
+      WHERE id=? AND status='reserved'`).run(tokens(usage?.input), tokens(usage?.output), tokens(usage?.cached), usd, hold.id);
     if (changes !== 1) return 0;
     for (const [period, key, cap] of [
       ['day',hold.date,this.config.daily_hard_cap_usd], ['month',hold.month,this.config.monthly_hard_cap_usd],

@@ -3,7 +3,7 @@ import type { Privacy, ToolCall } from '../shared/protocol.js';
 const rank = { PUBLIC: 0, SENSITIVE: 1, STRICT_LOCAL: 2 } as const;
 export const higherPrivacy = (left: Privacy, right: Privacy) => rank[right] > rank[left] ? right : left;
 const patterns = [
-  ['KEY', /\b(?:sk-(?:proj-)?[A-Za-z\d_-]{12,}|AKIA[A-Z0-9]{16}|gh[pousr]_[A-Za-z\d]{16,}|AIza[A-Za-z\d_-]{30,})(?!\w)/g],
+  ['KEY', /\b(?:sk-(?:proj-)?[A-Za-z\d_-]{12,}|AKIA[A-Z0-9]{16}|gh[pousr]_[A-Za-z\d]{16,}|AIza[A-Za-z\d_-]{30,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|\d{8,10}:[A-Za-z0-9_-]{35}(?![A-Za-z0-9_-]))(?!\w)/g],
   ['ID', /(?<![a-z\d-])\d{6}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dX](?![a-z\d-])/gi],
   ['PHONE', /(?<![a-z\d-])(?:\+?86[ -]?)?1[3-9]\d[ -]?\d{4}[ -]?\d{4}(?![a-z\d-])/gi],
   ['CARD', /(?<![a-z\d-])(?:\d[ -]?){12,18}\d(?![a-z\d-])/gi],
@@ -110,6 +110,10 @@ export class PiiVault {
         }
         if (numeric < end) cut = numeric;
         while (identifierChar.test(text[cut - 1] ?? '')) cut--;
+        if (text[cut - 1] === ':') {
+          const botId = /(?:^|\W)(\d{8,10}):$/.exec(text.slice(Math.max(0, cut - 12), cut));
+          if (botId) cut -= botId[1].length + 1;
+        }
         for (const [, regex] of patterns) {
           for (const match of text.matchAll(regex)) {
             if (match.index < cut && match.index + match[0].length > cut) cut = match.index;

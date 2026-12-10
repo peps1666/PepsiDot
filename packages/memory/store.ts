@@ -77,6 +77,30 @@ export class Store {
           CREATE INDEX IF NOT EXISTS workspace_mutations_status ON workspace_mutations(status);
         `);
       }
+      const tableColumns = this.db.prepare<[string], { name: string }>('SELECT name FROM pragma_table_info(?)');
+      this.transaction(() => {
+        const outbox = new Set(tableColumns.all('outbound_outbox').map(row => row.name));
+        if (outbox.has('status') && outbox.has('expires_at') && !outbox.has('next_attempt_at')) {
+          this.db.exec('ALTER TABLE outbound_outbox ADD COLUMN next_attempt_at INTEGER NOT NULL DEFAULT 0');
+        }
+      });
+      for (const [table, indexes] of [
+        ['job_runs', [
+          ['job_runs_job_outcome', 'job_id', 'outcome'],
+          ['job_runs_job_started', 'job_id', 'started_at DESC'],
+        ]],
+        ['outbound_outbox', [
+          ['outbound_outbox_status_expiry_attempt', 'status', 'expires_at', 'next_attempt_at'],
+          ['outbound_outbox_channel_status_created', 'target_channel', 'status', 'created_at DESC'],
+        ]],
+      ] as const) {
+        const columns = new Set(tableColumns.all(table).map(row => row.name));
+        for (const [name, ...fields] of indexes) {
+          if (fields.every(field => columns.has(field.replace(/ DESC$/, '')))) {
+            this.db.exec('CREATE INDEX IF NOT EXISTS ' + name + ' ON ' + table + '(' + fields.join(', ') + ')');
+          }
+        }
+      }
     } catch (error) {
       this.db.close();
       throw error;
@@ -138,12 +162,23 @@ export class Store {
   }
 
   events(session: string, query = '', turns?: string[]): Event[] {
-    return this.db.prepare<[string, string, string | null, string | null], { body: string }>(`
-      SELECT tr.body FROM transcript tr JOIN turns t ON t.id = tr.turn
+    return this.db.prepare<[string, string, string | null, string | null], { body: string; at: string }>(`
+      SELECT tr.body,tr.at FROM transcript tr JOIN turns t ON t.id = tr.turn
       WHERE t.session = ? AND tr.kind = 'event' AND instr(tr.body, ?) > 0
         AND (? IS NULL OR t.id IN (SELECT value FROM json_each(?))) ORDER BY tr.seq
     `).all(session, query, turns ? JSON.stringify(turns) : null, turns ? JSON.stringify(turns) : null)
-      .map(row => JSON.parse(String(row.body)));
+      .map(row => {
+        const event = JSON.parse(row.body) as Event;
+        if (event.at !== undefined) return event;
+        if (event.type === 'done' && event.status === 'interrupted') {
+          // Recovery markers retain their legacy enumerable shape for in-process callers.
+          return Object.defineProperties(event, {
+            at: { value: row.at },
+            toJSON: { value: () => ({ ...event, at: row.at }) },
+          });
+        }
+        return { ...event, at: row.at };
+      });
   }
 
   transcript(session: string, query = '') {

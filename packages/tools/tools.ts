@@ -1,8 +1,9 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, copyFileSync, constants, openSync, fstatSync, lstatSync, readSync, renameSync, unlinkSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { basename, join, matchesGlob } from 'node:path';
 import { promisify } from 'node:util';
+import { Script } from 'node:vm';
 import { z } from 'zod';
 import type { Config } from '../shared/config.js';
 import type { Store } from '../memory/store.js';
@@ -53,6 +54,23 @@ export function define<S extends z.ZodObject>(
 const file = z.string().min(1).max(1024);
 const execute = promisify(execFile);
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+const searchOutputLimit = 16_000;
+const regexLines = new Script(
+  'for (let i = 0; i < lines.length && hits.length < limit; i++) if (pattern.test(lines[i])) hits.push(i)',
+);
+
+function matchingLines(lines: string[], query: string, pattern: RegExp | undefined, limit: number) {
+  const hits: number[] = [];
+  if (pattern) {
+    // Bound backtracking from model-supplied expressions.
+    regexLines.runInNewContext({ lines, pattern, limit, hits }, { timeout: 100 });
+  } else {
+    for (let i = 0; i < lines.length && hits.length < limit; i++) {
+      if (lines[i].includes(query)) hits.push(i);
+    }
+  }
+  return hits;
+}
 
 function digestFile(path: string) {
   const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
@@ -94,11 +112,52 @@ export function builtins(workspace: Workspace, journal: WorkspaceMutationJournal
         else if (workspace.isSensitive(path) || entries.some(entry => workspace.isSensitive(path === '.' ? entry.name : `${path}/${entry.name}`))) meta.sensitive?.();
         return JSON.stringify(entries);
       }),
-    read_file: define('读取工作区内的 UTF-8 文本文件', z.strictObject({ path: file }), 'L0', true,
-      ({ path }, meta) => {
+    read_file: define('读取工作区内的 UTF-8 文本文件，可指定起始行和行数', z.strictObject({
+      path: file, offset: z.number().int().min(1).optional(), limit: z.number().int().min(1).max(500).optional(),
+    }), 'L0', true, ({ path, offset, limit }, meta) => {
         const { before, text } = inspect(path, meta);
         if (before === null) throw new Error('文件不存在');
-        return text;
+        if (offset === undefined && limit === undefined) return text;
+        const start = (offset ?? 1) - 1;
+        const lines = text.split(/\r?\n/);
+        if (lines.at(-1) === '') lines.pop();
+        return lines.slice(start, limit === undefined ? undefined : start + limit).join('\n');
+      }),
+    search_files: define('在工作区内递归搜索 UTF-8 文本，返回文件路径、行号和内容', z.strictObject({
+      query: z.string().min(1).max(200), path: file.default('.').optional(), regex: z.boolean().default(false).optional(),
+      glob: z.string().min(1).max(1024).optional(), max_results: z.number().int().min(1).max(100).default(30).optional(),
+    }), 'L0', true, ({ query, path = '.', regex = false, glob, max_results = 30 }, meta) => {
+        const pattern = regex ? new RegExp(query, 'u') : undefined;
+        const output: string[] = [];
+        let remaining = searchOutputLimit;
+        for (const rel of workspace.walkFiles(path)) {
+          meta.signal.throwIfAborted();
+          if (glob && !matchesGlob(rel, glob) && (glob.includes('/') || !matchesGlob(basename(rel), glob))) continue;
+          let body: string;
+          try {
+            const bytes = workspace.readOptional(rel);
+            if (!bytes) continue;
+            body = utf8.decode(bytes);
+          } catch {
+            continue;
+          }
+          if (/[\x00-\x08\x0e-\x1f\x7f]/.test(body)) continue;
+          const lines = body.split(/\r?\n/);
+          if (lines.at(-1) === '') lines.pop();
+          const hits = matchingLines(lines, query, pattern, max_results - output.length);
+          if (!hits.length) continue;
+          if (workspace.isPrivate(rel, body)) meta.taint();
+          else if (workspace.isSensitive(rel, body)) meta.sensitive?.();
+          for (const index of hits) {
+            const prefix = rel + ':' + (index + 1) + ': ';
+            if (remaining <= prefix.length) return output.join('\n');
+            const line = prefix + lines[index];
+            output.push(line.length <= remaining ? line : line.slice(0, remaining - 1) + '…');
+            remaining -= line.length + 1;
+            if (remaining <= 0 || output.length >= max_results) return output.join('\n');
+          }
+        }
+        return output.join('\n');
       }),
     write_file: define('新建或完整重写工作区文件，自动保存差异和快照', z.strictObject({ path: file, content: z.string() }),
       'L1', true, ({ path, content }, meta) => change(path, inspect(path, meta).before, content, meta)),

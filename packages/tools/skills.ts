@@ -1,5 +1,5 @@
-import { lstatSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { createTwoFilesPatch } from 'diff';
 import { parse, stringify } from 'yaml';
 import { z } from 'zod';
@@ -8,7 +8,7 @@ import { atomicWrite, FILE_LIMIT } from './workspace.js';
 import { define } from './tools.js';
 
 const nameSchema = z.string().regex(/^[a-z0-9][a-z0-9-]{0,40}$/);
-const metadata = z.object({
+const metadata = z.strictObject({
   name: nameSchema, description: z.string().trim().min(1).max(300),
   privacy_floor: z.enum(['PUBLIC','SENSITIVE','STRICT_LOCAL']),
   requires_network: z.boolean().default(false),
@@ -22,6 +22,7 @@ const seeds = [
   ['workspace-organizer', '盘点并整理工作区', '枚举工作区并归类，先列出拟整理的文件，再按用户授权写入索引。涉及删除时提交逐项审批。'],
   ['deep-research', '整理问题、证据与结论', '从本地资料开始，按问题、证据、结论整理。可联网时补充公开来源。标注事实和推断。'],
 ] as const;
+const builtinNames = new Set<string>(seeds.map(([name]) => name));
 
 function statOptional(path: string) {
   try { return lstatSync(path); }
@@ -30,13 +31,25 @@ function statOptional(path: string) {
   }
 }
 
-function readMarkdown(path: string, optional = false) {
+function readMarkdown(path: string) {
   const stat = statOptional(path);
-  if (!stat && optional) return '';
-  if (!stat?.isFile() || stat.size > FILE_LIMIT) throw new Error('技能需要 512 KiB 以内的普通 Markdown 文件');
-  const raw = readFileSync(path);
-  if (raw.length > FILE_LIMIT) throw new Error('技能超过 512 KiB');
-  return raw.toString('utf8');
+  if (!stat) return;
+  if (!stat.isFile() || stat.nlink !== 1 || stat.size > FILE_LIMIT) {
+    throw new Error('技能需要 512 KiB 以内的普通 Markdown 文件');
+  }
+  const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  try {
+    const current = fstatSync(fd);
+    if (!current.isFile() || current.nlink !== 1 || current.size > FILE_LIMIT ||
+      current.dev !== stat.dev || current.ino !== stat.ino || !lstatSync(path).isFile()) {
+      throw new Error('技能文件已变化');
+    }
+    const raw = readFileSync(fd);
+    if (raw.length > FILE_LIMIT) throw new Error('技能超过 512 KiB');
+    return { text: raw.toString('utf8'), updatedAt: current.mtimeMs };
+  } finally {
+    closeSync(fd);
+  }
 }
 
 function writeMarkdown(input: Draft) {
@@ -46,6 +59,8 @@ function writeMarkdown(input: Draft) {
 
 export class Skills {
   constructor(private root: string) {
+    mkdirSync(this.root, { recursive: true });
+    if (!lstatSync(this.root).isDirectory()) throw new Error('技能根目录必须为本地目录');
     for (const [name, description, body] of seeds) {
       if (!statOptional(join(this.root, name))) this.write({ name, description, body,
         requires_network: false, privacy_floor: 'PUBLIC' });
@@ -53,6 +68,7 @@ export class Skills {
   }
 
   private path(name: string) {
+    if (!lstatSync(this.root).isDirectory()) throw new Error('技能根目录必须为本地目录');
     const folder = join(this.root, nameSchema.parse(name));
     const path = join(folder, 'SKILL.md');
     const dir = statOptional(folder);
@@ -62,29 +78,52 @@ export class Skills {
     return path;
   }
 
-  private read(name: string) {
+  get(name: string) {
     const raw = readMarkdown(this.path(name));
-    const match = raw.match(/^\uFEFF?---[ \t]*\r?\n([\s\S]+?)\r?\n---[ \t]*(?:\r?\n|$)([\s\S]*)/);
+    if (!raw) return;
+    const match = raw.text.match(/^\uFEFF?---[ \t]*\r?\n([\s\S]+?)\r?\n---[ \t]*(?:\r?\n|$)([\s\S]*)/);
     if (!match) throw new Error('技能缺少 Frontmatter');
     const info = metadata.parse(parse(match[1]));
     if (info.name !== name) throw new Error('技能名与目录不一致');
-    return { ...info, body: match[2].trim() };
+    return { ...info, body: match[2].trim(), builtin: builtinNames.has(name), updatedAt: raw.updatedAt };
   }
 
-  catalog(privacy: Privacy) {
+  list() {
     return readdirSync(this.root, { withFileTypes: true }).flatMap(entry => {
       if (!entry.isDirectory()) return [];
       try {
-        const { name, description, requires_network } = this.read(entry.name);
-        return requires_network && privacy === 'STRICT_LOCAL' ? [] : [{ name, description }];
+        const skill = this.get(entry.name);
+        if (!skill) return [];
+        const { body, ...info } = skill;
+        return [info];
       } catch { return []; }
     });
+  }
+
+  catalog(privacy: Privacy) {
+    return this.list().flatMap(({ name, description, requires_network }) =>
+      requires_network && privacy === 'STRICT_LOCAL' ? [] : [{ name, description }]);
+  }
+
+  save(input: unknown) {
+    const chosen = draft.parse(input);
+    this.write(chosen);
+    return this.get(chosen.name)!;
+  }
+
+  delete(name: string): boolean {
+    if (builtinNames.has(name)) throw new Error('不能删除内置技能');
+    const folder = dirname(this.path(name));
+    if (!statOptional(folder)) return false;
+    rmSync(folder, { recursive: true });
+    return true;
   }
 
   private write(input: Draft) {
     const path = this.path(input.name);
     mkdirSync(join(this.root, input.name), { recursive: true });
-    atomicWrite(path, writeMarkdown(input));
+    this.path(input.name);
+    atomicWrite(path, writeMarkdown(input), () => { this.path(input.name); });
   }
 
   tools() {
@@ -99,7 +138,7 @@ export class Skills {
     save.approvalInput = (input, meta) => {
       const chosen = draft.parse(input);
       const path = this.path(chosen.name);
-      const before = readMarkdown(path, true);
+      const before = readMarkdown(path)?.text ?? '';
       return {
         name: chosen.name, privacy_floor: chosen.privacy_floor,
         diff: createTwoFilesPatch('SKILL.md', 'SKILL.md', before, writeMarkdown(chosen), '', ''),
@@ -108,9 +147,10 @@ export class Skills {
     };
     return {
       skill_save: save,
-      activate_skill: define('按需加载技能全文，校验技能隐私', z.object({ name: nameSchema }), 'L0', true,
+      activate_skill: define('按需加载技能全文，校验技能隐私', z.strictObject({ name: nameSchema }), 'L0', true,
         ({ name }, meta) => {
-          const skill = this.read(name);
+          const skill = this.get(name);
+          if (!skill) throw new Error('技能不存在');
           if (skill.requires_network && (meta.scope.privacy === 'STRICT_LOCAL' || skill.privacy_floor === 'STRICT_LOCAL' || meta.localOnly)) {
             throw new Error('当前回合无法开启依赖联网的技能');
           }

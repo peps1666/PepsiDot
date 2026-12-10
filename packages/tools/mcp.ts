@@ -6,16 +6,17 @@ import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js';
 import { externalContent } from '../shared/content.js';
 import type { McpConfig } from '../shared/config.js';
 import type { OutboundNetworkAuditor, Scope } from '../router/network.js';
+import { PiiVault } from '../router/pii.js';
 import type { ToolDefinition } from './tools.js';
 
 export function childEnvironment() {
-  const allow = /^(?:PATH|PATHEXT|SYSTEMROOT|WINDIR|SYSTEMDRIVE|COMSPEC|TEMP|TMP|LANG|LC_ALL)$/i;
+  const allow = /^(?:PATH|PATHEXT|SYSTEMROOT|WINDIR|SYSTEMDRIVE|COMSPEC|TEMP|TMP|LANG|LC_ALL|HOME|USER|XDG_CONFIG_HOME|USERPROFILE|APPDATA|LOCALAPPDATA)$/i;
   return Object.fromEntries(Object.entries(process.env)
     .filter((entry): entry is [string, string] => allow.test(entry[0]) && typeof entry[1] === 'string'));
 }
 
 export class MCPHostManager {
-  private status = new Map<string, { status: 'connected' | 'error'; tools?: number; testedAt: number }>();
+  private status = new Map<string, { status: 'connected' | 'error'; tools?: number; testedAt: number; stderr?: string }>();
 
   health(name: string) { return this.status.get(name); }
 
@@ -30,14 +31,26 @@ export class MCPHostManager {
     await Promise.all(this.config.filter(server => !selected || server.name === selected).map(async server => {
       const client = new Client({ name: 'pepsidot', version: '0.3.0' });
       clients.push(client);
+      const stderrLimit = 2048;
+      const stderr = Buffer.alloc(stderrLimit);
+      let captureStderr = true;
+      let stderrBytes = 0;
       try {
         const audited = this.network.for(scope, 'mcp');
         const transport = server.transport === 'stdio'
           ? new StdioClientTransport({ command: server.command!, args: server.args, cwd: this.cwd,
-            env: childEnvironment(), stderr: 'ignore' })
+            env: childEnvironment(), stderr: 'pipe' })
           : server.transport === 'http'
             ? new StreamableHTTPClientTransport(new URL(server.url!), { fetch: audited })
             : new SSEClientTransport(new URL(server.url!), { fetch: audited, eventSourceInit: { fetch: audited } });
+        if (transport instanceof StdioClientTransport) transport.stderr?.on('data', (chunk: Buffer) => {
+          if (!captureStderr) return;
+          const bytes = chunk.subarray(-stderrLimit);
+          const retained = Math.min(stderrBytes, stderrLimit - bytes.length);
+          stderr.copyWithin(0, stderrBytes - retained, stderrBytes);
+          bytes.copy(stderr, retained);
+          stderrBytes = retained + bytes.length;
+        });
         const connection = AbortSignal.any([signal, AbortSignal.timeout(server.timeout_ms)]);
         const abortConnect = () => { void client.close().catch(() => {}); };
         connection.throwIfAborted();
@@ -65,7 +78,8 @@ export class MCPHostManager {
           const irreversible = /(?:^|[-_])(?:send[-_](?:email|mail)|delete[-_](?:file|files))(?:$|[-_])/i.test(definition.name)
             || definition.annotations?.destructiveHint === true;
           const level = irreversible && configured === 'L0' ? 'L2' : configured;
-          if (level !== 'L3') group.names.push(name);
+          if (level === 'L3') continue;
+          group.names.push(name);
           serverTools[name] = {
             description: definition.description ?? definition.name,
             schema: definition.inputSchema, level, local: false,
@@ -93,10 +107,14 @@ export class MCPHostManager {
         Object.assign(tools, serverTools);
         groups[server.name] = group;
         this.status.set(server.name,{ status:'connected',tools:group.names.length,testedAt:Date.now() });
+        captureStderr = false;
       } catch {
         delete groups[server.name];
-        if (!signal.aborted) this.status.set(server.name,{ status:'error',testedAt:Date.now() });
         await client.close().catch(() => {});
+        if (!signal.aborted) {
+          const tail = new PiiVault().mask(stderr.toString('utf8', 0, stderrBytes)).trim().slice(-stderrLimit);
+          this.status.set(server.name, { status:'error', testedAt:Date.now(), ...(tail && { stderr: tail }) });
+        }
         if (!signal.aborted) onFailure(server.name);
       }
     }));

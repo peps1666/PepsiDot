@@ -202,21 +202,29 @@ export class Vaults {
         this.warnings.set(mount.id,mount.path);
       }
     }
-    if (!this.embed || !this.embeddingModel) return;
-    const reusable = this.usableVectors();
-    const found = db.prepare<[],Chunk>(`SELECT ${projection} FROM vault_chunks c JOIN vault_files f ON f.id=c.file_id
-      ${reusable ? 'WHERE c.id NOT IN (SELECT chunk_id FROM vault_chunks_vec)' : ''}`).all()
-      .filter(row => this.mounts.has(row.mount_id));
-    for (let offset = 0; offset < found.length && !this.abort.signal.aborted; offset += 16) {
-      const batch = found.slice(offset,offset+16);
+    if (!this.embed || !this.embeddingModel || !this.mounts.size) return;
+    const mounted = JSON.stringify([...this.mounts.keys()]);
+    let dimension: number | undefined;
+    let cursor = 0;
+    while (!this.abort.signal.aborted) {
+      const reusable = this.usableVectors();
+      const missing = reusable ? 'AND c.id NOT IN (SELECT chunk_id FROM vault_chunks_vec)' : '';
+      const batch = db.prepare<[number, string], Chunk & { rowid: number }>(`
+        SELECT ${projection},c.rowid AS rowid FROM vault_chunks c JOIN vault_files f ON f.id=c.file_id
+        WHERE c.rowid>? AND f.mount_id IN (SELECT value FROM json_each(?)) ${missing} ORDER BY c.rowid LIMIT 16
+      `).all(cursor, mounted);
+      if (!batch.length) return;
       const privacy = batch.reduce<Privacy>((level, row) => higherPrivacy(level,row.privacy_level),'PUBLIC');
       let values: number[][];
       try { values = await this.embed({ privacy }, batch.map(row => row.content), this.abort.signal,'document'); }
       catch { return; }
       const dim = values[0]?.length;
       if (this.abort.signal.aborted || !Array.isArray(values) || !dim || dim > 8192 || values.length !== batch.length ||
+        (dimension !== undefined && dimension !== dim) ||
         values.some(row => !Array.isArray(row) || row.length !== dim || row.some(number => !Number.isFinite(number)))) return;
+      dimension = dim;
       const key = this.embeddingModel + ':' + dim;
+      const reset = this.vectorSignature() !== key;
       this.store.transaction(() => {
         const current = this.vectorSignature();
         if (!this.hasVectors() || current !== key) {
@@ -233,22 +241,14 @@ export class Vaults {
           insert.run(row.id,JSON.stringify(values[index]));
         });
       });
+      // A dimension change deletes vectors skipped before the first unembedded row.
+      cursor = reusable && reset ? 0 : batch.at(-1)!.rowid;
     }
   }
 
   async search(query: string, scope: Scope, signal: AbortSignal, upgrade: (privacy: Privacy)=>void) {
     const db = this.store.db;
-    const words = [...new Set(tokens(query))];
-    const exact = words.length ? db.prepare<[string],Chunk>(`SELECT ${projection} FROM vault_chunks_fts
-      JOIN vault_chunks c ON c.rowid=vault_chunks_fts.rowid JOIN vault_files f ON f.id=c.file_id
-      WHERE vault_chunks_fts MATCH ? ORDER BY bm25(vault_chunks_fts) LIMIT 30`).all(words.map(word=>'"'+word+'"').join(' OR ')) : [];
-    const ranks = new Map<string,{chunk:Chunk; score:number}>();
-    const rank = (row: Chunk, index: number) => {
-      if (!this.mounts.has(row.mount_id)) return;
-      upgrade(row.privacy_level);
-      ranks.set(row.id,{chunk:row,score:(ranks.get(row.id)?.score ?? 0)+1/(61+index)});
-    };
-    exact.forEach(rank);
+    let nearest: { chunk_id: string; distance: number }[] = [];
     if (this.embed && this.mounts.size && this.usableVectors()) try {
       const [vector] = await this.embed(scope,[query],signal,'query');
       signal.throwIfAborted();
@@ -256,12 +256,35 @@ export class Vaults {
       const dimension = Number(signature?.slice((signature.lastIndexOf(':') ?? -1) + 1));
       if (!Array.isArray(vector) || !dimension || vector.length !== dimension ||
         vector.some(number => !Number.isFinite(number))) throw new Error('Vault Embedding 返回了无效的向量');
-      const rows = db.prepare<[string],{chunk_id:string;distance:number}>(
-        'SELECT chunk_id,distance FROM vault_chunks_vec WHERE embedding MATCH ? AND k=30 ORDER BY distance').all(JSON.stringify(vector));
-      const chunk = db.prepare<[string],Chunk>(`SELECT ${projection} FROM vault_chunks c JOIN vault_files f ON f.id=c.file_id WHERE c.id=?`);
-      rows.filter(row=>row.distance<=0.45).forEach((row,index)=>{ const found = chunk.get(row.chunk_id); if (found) rank(found,index); });
+      nearest = db.prepare<[string],{chunk_id:string;distance:number}>(
+        'SELECT chunk_id,distance FROM vault_chunks_vec WHERE embedding MATCH ? AND k=30 ORDER BY distance',
+      ).all(JSON.stringify(vector)).filter(row => row.distance <= 0.45);
     } catch { signal.throwIfAborted(); }
-    return [...ranks.values()].sort((a,b)=>b.score-a.score).slice(0,6).map(({chunk})=>this.citation(chunk));
+
+    const words = [...new Set(tokens(query))];
+    const exact = words.length ? db.prepare<[string],Chunk>(`SELECT ${projection} FROM vault_chunks_fts
+      JOIN vault_chunks c ON c.rowid=vault_chunks_fts.rowid JOIN vault_files f ON f.id=c.file_id
+      WHERE vault_chunks_fts MATCH ? ORDER BY bm25(vault_chunks_fts) LIMIT 30`).all(words.map(word=>'"'+word+'"').join(' OR ')) : [];
+    const ranks = new Map<string,{chunk:Chunk; score:number}>();
+    const rank = (row: Chunk, index: number) => {
+      if (!this.mounts.has(row.mount_id)) return;
+      ranks.set(row.id,{chunk:row,score:(ranks.get(row.id)?.score ?? 0)+1/(61+index)});
+    };
+    exact.forEach(rank);
+    if (nearest.length) {
+      const rows = db.prepare<string[], Chunk>(`
+        SELECT ${projection} FROM vault_chunks c JOIN vault_files f ON f.id=c.file_id WHERE c.id IN (${nearest.map(() => '?').join(',')})
+      `).all(...nearest.map(row => row.chunk_id));
+      const chunks = new Map(rows.map(row => [row.id, row]));
+      nearest.forEach((row, index) => {
+        const chunk = chunks.get(row.chunk_id);
+        if (chunk) rank(chunk, index);
+      });
+    }
+    return [...ranks.values()].sort((a,b)=>b.score-a.score).slice(0,6).map(({chunk}) => {
+      upgrade(chunk.privacy_level);
+      return this.citation(chunk);
+    });
   }
 
   private citation(chunk: Chunk) {

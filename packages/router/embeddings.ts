@@ -2,6 +2,16 @@ import type { Embed } from '../memory/memories.js';
 import { localEndpoint, type Config } from '../shared/config.js';
 import { compatibleConnection, type OutboundNetworkAuditor } from './network.js';
 
+function embeddingInput(model: string, texts: string[], purpose: Parameters<Embed>[3]) {
+  if (/^nomic-embed-text(?::|$)/.test(model)) {
+    return texts.map(text => `search_${purpose}: ${text}`);
+  }
+  if (/^qwen3-embedding(?::|$)/i.test(model) && purpose === 'query') {
+    return texts.map(text => `Instruct: Retrieve personal memory facts that answer the question.\nQuery: ${text}`);
+  }
+  return texts;
+}
+
 function validateVectors(vectors: unknown, count: number): number[][] {
   if (!Array.isArray(vectors) || vectors.length !== count || vectors.some(vector =>
     !Array.isArray(vector) || !vector.length || vector.length !== vectors[0].length ||
@@ -33,12 +43,7 @@ function ollamaEmbed(backend: Omit<Extract<Config['local_embedding'], { provider
       if (!details?.model_info || details.remote_host || details.remote_model) throw new Error('本机 Embedding 模型不可用');
       localModel = true;
     }
-    let input = texts;
-    if (/^nomic-embed-text(?::|$)/.test(model)) {
-      input = texts.map(text => `search_${purpose}: ${text}`);
-    } else if (/^qwen3-embedding(?::|$)/i.test(model) && purpose === 'query') {
-      input = texts.map(text => `Instruct: Retrieve personal memory facts that answer the question.\nQuery: ${text}`);
-    }
+    const input = embeddingInput(model, texts, purpose);
     const response = await send(url.origin + '/api/embed', {
       method: 'POST', headers: { 'content-type': 'application/json' },
       signal: deadline,
@@ -63,13 +68,13 @@ export function localEmbeddings(config: Config, network: OutboundNetworkAuditor)
   const backend = config.local_embedding;
   if (backend.provider === 'none') return;
   if (backend.provider === 'ollama') return ollamaEmbed(backend, network);
-  return async (scope, input, signal) => {
+  return async (scope, texts, signal, purpose) => {
     const connection = compatibleConnection(backend);
     const send = network.for(scope, 'local_embed', connection.origin, backend.allow_private_lan);
     const response = await send(connection.baseURL + '/embeddings', {
       method: 'POST', headers: { ...connection.headers, 'content-type': 'application/json' },
       signal: AbortSignal.any([signal, AbortSignal.timeout(20_000)]),
-      body: JSON.stringify({ model: backend.model, input }),
+      body: JSON.stringify({ model: backend.model, input: embeddingInput(backend.model, texts, purpose) }),
     });
     if (!response.ok) { await response.body?.cancel(); throw new Error('本地 Embedding 不可用'); }
     const data = (await response.json())?.data as { index?: number; embedding: number[] }[] | undefined;
@@ -80,6 +85,6 @@ export function localEmbeddings(config: Config, network: OutboundNetworkAuditor)
       data.sort((a, b) => (a.index ?? -1) - (b.index ?? -1));
       if (data.some((row, index) => row.index !== index)) throw new Error('Embedding 返回了无效的向量序号');
     }
-    return validateVectors(data.map(row => row.embedding), input.length);
+    return validateVectors(data.map(row => row.embedding), texts.length);
   };
 }

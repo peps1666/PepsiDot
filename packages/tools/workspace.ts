@@ -3,7 +3,7 @@ import {
   readdirSync, readSync, realpathSync, renameSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
-import { basename, dirname, isAbsolute, join, matchesGlob, relative, resolve, sep } from 'node:path';
+import { basename, dirname, extname, isAbsolute, join, matchesGlob, relative, resolve, sep, win32 } from 'node:path';
 import { createTwoFilesPatch } from 'diff';
 import { parse } from 'yaml';
 import type { Store } from '../memory/store.js';
@@ -17,6 +17,7 @@ const within = (root: string, path: string) => {
   return offset !== '..' && !offset.startsWith('..' + sep) && !isAbsolute(offset);
 };
 const blocked = /^(?:\.(?:env(?:\..*)?|ssh|aws|gnupg|pepsidot|git|npmrc|netrc|docker|kube)|(?:ntuser\.dat|id_(?:rsa|ed25519|ecdsa|dsa))|.*\.(?:pem|key|pfx|p12))$/i;
+const skipped = /^(?:\.git|node_modules|dist|\.pepsidot-.*\.tmp)$/i;
 const frontmatter = /^\uFEFF?---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/;
 
 export function markedPrivate(text: string): boolean {
@@ -37,7 +38,7 @@ export class Workspace {
     readOnlyMounts: string[] = []) {
     this.root = realpathSync(root);
     const dataHome = realpathSync(home);
-    if (!relative(dataHome, this.root) || within(join(dataHome, 'data'), this.root) || within(join(dataHome, 'skills'), this.root)) {
+    if (!relative(dataHome, this.root) || ['data', 'skills', 'logs'].some(name => within(join(dataHome, name), this.root))) {
       throw new Error('工作区与内部数据目录重叠');
     }
     this.protectedPaths = ['config.yaml', 'SOUL.md', 'USER.md', 'HEARTBEAT.md', 'data', 'skills', 'logs']
@@ -136,6 +137,64 @@ export class Workspace {
         return [];
       }
     });
+  }
+
+  *walkFiles(input = '.'): Generator<string> {
+    const target = this.resolve(input);
+    const start = relative(this.root, target).replaceAll(sep, '/') || '.';
+    if (start.split('/').some(part => skipped.test(part))) return;
+    if (lstatSync(target).isFile()) {
+      yield start;
+      return;
+    }
+    const pending = [start];
+    while (pending.length) {
+      const folder = pending.pop()!;
+      let entries: ReturnType<Workspace['list']>;
+      try { entries = this.list(folder); }
+      catch (error) {
+        if (folder === start) throw error;
+        continue;
+      }
+      for (const { name, directory } of entries) {
+        if (skipped.test(name)) continue;
+        const path = folder === '.' ? name : folder + '/' + name;
+        if (directory) pending.push(path);
+        else yield path;
+      }
+    }
+  }
+
+  listFiles(query?: string, limit = 200): string[] {
+    const match = (query ?? '').replaceAll('\\', '/').toLowerCase();
+    const paths: string[] = [];
+    if (limit <= 0) return paths;
+    for (const path of this.walkFiles()) {
+      if (!path.toLowerCase().includes(match)) continue;
+      paths.push(path);
+      if (paths.length >= limit) break;
+    }
+    return paths;
+  }
+
+  saveInboxFile(filename: string, bytes: Buffer): string {
+    if (bytes.length > FILE_LIMIT) throw new Error('文件超过 512 KiB');
+    const original = win32.basename(filename).replace(/[. ]+$/, '');
+    const extension = extname(original);
+    if (/\.(?:pem|key|pfx|p12)$/i.test(original)) throw new Error('禁止上传密钥文件');
+    const clean = (value: string) => value.replace(/[^\p{L}\p{N}_.-]/gu, '_');
+    const stem = clean(original.slice(0, original.length - extension.length)).replace(/^[.-]+/, '');
+    let name = (Array.from(stem).slice(0, 48).join('') || 'attachment') + clean(extension).slice(0, 24);
+    if (blocked.test(name) || /^(?:con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(?:\.|$)/i.test(name)) name = '_' + name;
+    const date = new Date().toISOString().slice(0, 10).replaceAll('-', '');
+    const folder = 'inbox/' + date;
+    let path = folder + '/' + name;
+    while (existsSync(this.resolve(path, true))) path = folder + '/' + randomUUID() + '-' + name;
+    this.createParents(path);
+    atomicWrite(this.resolve(path, true), bytes, () => {
+      if (existsSync(this.resolve(path, true))) throw new Error('上传目标已存在');
+    });
+    return path;
   }
 
   referencesPrivate(text: string): boolean {

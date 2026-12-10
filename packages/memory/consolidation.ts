@@ -5,6 +5,7 @@ import { PiiVault, hasPiiPlaceholder, higherPrivacy } from '../router/pii.js';
 import type { Scope } from '../router/network.js';
 import type { MemoryPrivacy } from '../shared/protocol.js';
 import { encodeMemory, type Memories } from './memories.js';
+import { parseModelJson } from './model-json.js';
 import type { Store } from './store.js';
 
 const buckets = [
@@ -18,10 +19,13 @@ type Run = { id: string; privacy_bucket: typeof buckets[number]['name']; started
 const answer = z.object({ groups: z.array(z.object({
   ids: z.array(z.string()).min(2), content: z.string().trim().min(1).max(2000),
 })) });
+const modelAnswer = answer.or(z.tuple([]).transform(() => ({ groups: [] })));
 const batchSize = 12;
 type Group = z.infer<typeof answer>['groups'][number] & { privacy: MemoryPrivacy; embedding?: number[] };
 
 export class Consolidator {
+  private active?: Promise<void>;
+
   constructor(private store: Store, private memories: Memories, private router: ModelRouter,
     private now = Date.now) {}
 
@@ -49,7 +53,15 @@ export class Consolidator {
     return restored;
   }
 
-  async run(signal: AbortSignal) {
+  get running() { return this.active !== undefined; }
+
+  run(signal: AbortSignal) {
+    this.active ??= Promise.resolve().then(() => this.runBuckets(signal))
+      .finally(() => { this.active = undefined; });
+    return this.active;
+  }
+
+  private async runBuckets(signal: AbortSignal) {
     for (const bucket of buckets) {
       if (signal.aborted) return;
       await this.runBucket(bucket,signal);
@@ -86,7 +98,7 @@ export class Consolidator {
           ],tools:{},signal,maxOutputTokens:1600,onText:()=>{},
         });
         signal.throwIfAborted();
-        const parsed = answer.parse(JSON.parse(result.text.trim().replace(/^\x60{3}(?:json)?\s*|\s*\x60{3}$/gi,'')));
+        const parsed = parseModelJson(result.text, modelAnswer);
         const submitted = new Set(batch.map(row=>row.id));
         const candidates = parsed.groups.filter(group => group.ids.every(id => submitted.has(id)))
           .map(group => ({ ...group, content: vault.mask(group.content) }))
