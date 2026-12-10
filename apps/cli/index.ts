@@ -179,7 +179,7 @@ try {
   } else if (action === 'init') {
     await init();
   } else if (action === 'doctor') {
-    await doctor();
+    await doctor(args.includes('--strict'));
   } else if (action === 'daemon') {
     const { home,config } = loadConfig();
     if (args[0] === 'status') {

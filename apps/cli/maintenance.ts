@@ -76,7 +76,7 @@ async function portAvailable(port: number) {
   });
 }
 
-async function checkOllama(origin: string, expected: string[]) {
+async function checkOllama(origin: string, expected: string[], strict: boolean) {
   try {
     const response = await fetch(origin + '/api/tags', { redirect: 'error', signal: AbortSignal.timeout(2500) });
     if (!response.ok) throw new Error();
@@ -84,10 +84,10 @@ async function checkOllama(origin: string, expected: string[]) {
     const local = models.filter(model => !model.remote_host && !model.remote_model).map(model => model.name);
     const missing = expected.filter(model => !local.includes(model) && !local.includes(model + ':latest'));
     console.log(missing.length ? `Ollama ${origin} 可连接，缺少本地模型 ${missing.join('、')}` : `Ollama ${origin} 及本地模型正常`);
-    if (missing.length) process.exitCode = 1;
+    if (strict && missing.length) process.exitCode = 1;
   } catch {
     console.log('Ollama 无法连接 ' + origin);
-    process.exitCode = 1;
+    if (strict) process.exitCode = 1;
   }
 }
 
@@ -110,7 +110,7 @@ async function checkEmbedding(config: Extract<ReturnType<typeof loadConfig>['con
   }
 }
 
-export async function doctor() {
+export async function doctor(strict = false) {
   const [major,minor] = process.versions.node.split('.').map(Number);
   const supported = major > 22 || major === 22 && minor >= 16;
   console.log(`Node ${process.versions.node} ${supported ? '正常' : '需使用 22.16 或更新版本'}`);
@@ -152,7 +152,7 @@ export async function doctor() {
     ollama.set(origin, [...(ollama.get(origin) ?? []), embedding.model]);
   } else if (embedding.provider === 'none') console.log('向量已关闭，当前使用本地词法检索');
   else await checkEmbedding(embedding);
-  for (const [origin, models] of ollama) await checkOllama(origin, models);
+  for (const [origin, models] of ollama) await checkOllama(origin, models, strict);
   await Promise.all(config.mail.accounts.map(async account => {
     const result = await probeMail(account);
     console.log(`IMAP ${account.label} (${account.host}) ${result.detail}`);
