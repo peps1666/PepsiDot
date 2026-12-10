@@ -1,10 +1,15 @@
 import type { Hono } from 'hono';
 import { z } from 'zod';
 import type { ConnectorRegistry } from '../../packages/connectors/registry.js';
+import type { Vaults } from '../../packages/memory/vaults.js';
 import { uuid } from './validation.js';
 
-export function registerApps(app: Hono, registry: ConnectorRegistry) {
+export function registerApps(app: Hono, registry: ConnectorRegistry, vaults: Vaults) {
   app.get('/api/apps', c => c.json(registry.list()));
+  app.post('/api/apps/vaults/sync', async c => {
+    await vaults.refresh();
+    return c.json({ vaults: registry.list().vaults });
+  });
   app.post('/api/apps/mail/:accountId/test', async c => {
     const watcher = registry.mail(c.req.param('accountId'));
     return watcher ? c.json(await watcher.test()) : c.json({ error:'邮箱账户不存在' },404);

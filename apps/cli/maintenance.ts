@@ -13,6 +13,10 @@ import { compatibleConnection, type Fetch } from '../../packages/router/network.
 import { environmentNames, hostPaths } from './backup.js';
 import { probeMail } from '../../packages/connectors/mail-watcher.js';
 import { atomicWrite } from '../../packages/tools/workspace.js';
+import type { ConnectorRegistry } from '../../packages/connectors/registry.js';
+import type { BudgetLedger } from '../../packages/router/budget.js';
+import type { Scheduler } from '../gateway/scheduler/scheduler.js';
+import { gatewayLogArchives, gatewayLogPath, type LogEntry, type LogLevel } from '../gateway/logger.js';
 
 export async function init() {
   const { home,workspace,config } = loadConfig();
@@ -59,13 +63,72 @@ export async function init() {
   console.log(`数据目录 ${home}\n工作区 ${workspace}\n下一步运行 pepsidot doctor，然后 pepsidot start。`);
 }
 
-export async function health(port: number) {
+async function gatewayJson<T>(port: number, path: string): Promise<T | undefined> {
   try {
-    const response = await fetch(`http://127.0.0.1:${port}/api/health`,{signal:AbortSignal.timeout(1500)});
-    if (!response.ok) return;
-    const data = await response.json() as {service:string;pid:number};
-    if (data.service === 'PepsiDot') return data;
+    const response = await fetch(`http://127.0.0.1:${port}${path}`, { redirect: 'error', signal: AbortSignal.timeout(1500) });
+    if (response.ok) return await response.json() as T;
   } catch { /* Gateway may be stopped. */ }
+}
+
+export async function health(port: number) {
+  const data = await gatewayJson<{ service: string; pid: number; version: string; workspace: string }>(port, '/api/health');
+  if (data?.service === 'PepsiDot') return data;
+}
+
+export async function status(port: number, workspace: string, daemon: { registered: boolean; detail?: string }, json: boolean) {
+  const running = await health(port);
+  const [budget, jobs, approvals, apps] = running ? await Promise.all([
+    gatewayJson<ReturnType<BudgetLedger['report']>>(port, '/api/budget'),
+    gatewayJson<ReturnType<Scheduler['list']>>(port, '/api/schedule'),
+    gatewayJson<{ count: number; tickets: { id: string; turn: string; session: string; pendingCount: number; expiresAt: number }[] }>(
+      port, '/api/approvals/pending'),
+    gatewayJson<ReturnType<ConnectorRegistry['list']>>(port, '/api/apps'),
+  ]) : [];
+  const activeCount = jobs?.filter(job => job.status === 'active').length ?? null;
+  const report = {
+    gateway: { online: Boolean(running), pid: running?.pid ?? null, version: running?.version ?? null,
+      port, workspace: running?.workspace ?? workspace },
+    daemon, budget: budget ?? null, schedule: { activeCount }, approvals: approvals ?? null, apps: apps ?? null,
+  };
+  if (json) return console.log(JSON.stringify(report));
+  console.log(running ? `PepsiDot ${running.version} · PID ${running.pid} · 端口 ${port}` : `网关离线 · 端口 ${port}`);
+  console.log(`工作区 ${report.gateway.workspace}\n守护进程${daemon.registered ? '已注册' : '未注册'}`);
+  if (budget) console.log(`预算（美元） 今日 ${budget.day.spent} / ${budget.day.cap} · 本月 ${budget.monthly.spent} / ${budget.monthly.cap}`);
+  if (activeCount !== null) console.log(`已启用的定时任务 ${activeCount}`);
+  if (approvals) console.log(`待处理的审批单 ${approvals.count}`);
+  if (apps) {
+    for (const group of Object.values(apps)) {
+      for (const app of group) console.log(`${app.label} · ${app.status}`);
+    }
+  }
+}
+
+export async function logs(home: string, lines: number, level: LogLevel | undefined, json: boolean) {
+  const path = gatewayLogPath(home);
+  const entries: LogEntry[] = [];
+  for (let archive = 0; archive <= gatewayLogArchives && entries.length < lines; archive++) {
+    let contents: string;
+    try { contents = await readFile(archive === 0 ? path : `${path}.${archive}`, 'utf8'); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+      throw error;
+    }
+    for (const line of contents.split(/\r?\n/).reverse()) {
+      let entry: LogEntry | undefined;
+      try { entry = JSON.parse(line) as LogEntry; }
+      catch { continue; }
+      if (!entry || typeof entry.message !== 'string' || typeof entry.at !== 'string' ||
+          !['error', 'warn', 'info'].includes(entry.level) || (level && level !== entry.level)) continue;
+      entries.push(entry);
+      if (entries.length >= lines) break;
+    }
+  }
+  entries.reverse();
+  if (json) return console.log(JSON.stringify(entries));
+  for (const entry of entries) {
+    const details = Array.isArray(entry.details) && entry.details.map(value => typeof value === 'string' ? value : JSON.stringify(value)).join(' ');
+    console.log(`${entry.at} ${entry.level.toUpperCase()} ${entry.message}${details ? ' ' + details : ''}`);
+  }
 }
 
 async function portAvailable(port: number) {

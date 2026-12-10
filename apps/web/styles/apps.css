@@ -1,0 +1,139 @@
+/* Applications and mail */
+.apps-content, .apps-section { display: flex; flex-direction: column; }
+.apps-content { gap: 1.35rem; }
+.apps-section { gap: 0.65rem; container-type: inline-size; }
+.apps-section h2 { margin: 0; font-size: 0.95rem; }
+.apps-controls, .digest-badges { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+.apps-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr)); gap: 0.75rem; }
+.apps-grid[data-kind="channels"] { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+
+@container (width < 875px) {
+  .apps-grid[data-kind="channels"] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@container (width < 420px) {
+  .apps-grid[data-kind="channels"] { grid-template-columns: minmax(0, 1fr); }
+}
+
+.app-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.44rem;
+  height: 100%;
+  min-width: 0;
+  margin: 0;
+  padding: 0.9rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-xs);
+  overflow-wrap: anywhere;
+}
+
+.app-card header { display: flex; align-items: flex-start; flex-wrap: wrap; justify-content: space-between; gap: 0.38rem; }
+.app-card header strong { font-size: 0.92rem; min-width: 0; }
+.app-card p, .mail-meta { margin: 0; color: var(--ink-muted); font-size: 0.83rem; }
+.app-card > small { color: var(--ink-muted); }
+.app-card .app-check-result { color: var(--ink-secondary); }
+.app-card-actions { margin-top: auto; padding-top: 0.7rem; border-top: 1px solid var(--border-subtle); }
+.apps-filter-bar { justify-content: flex-start; padding-bottom: 0.75rem; border-bottom: 1px solid var(--border-subtle); }
+.apps-filter-bar select { min-height: 34px; max-width: 100%; font-size: 0.83rem; }
+.digest-badges { gap: 0.35rem; }
+.mail-digest-card { height: auto; }
+.mail-section { margin-top: 0.36rem; color: var(--ink-secondary); font-size: 0.85rem; line-height: 1.55; }
+.mail-section ul { margin: 0.28rem 0 0; padding-inline-start: 1.2rem; }
+.mail-section li + li { margin-top: 0.22rem; }
+
+.info-callout {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.55rem;
+  padding: 0.7rem 0.85rem;
+  border: 1px solid var(--accent-soft-border);
+  border-radius: var(--radius-sm);
+  background: var(--accent-soft);
+  color: var(--ink-secondary);
+  font-size: 0.82rem;
+  line-height: 1.55;
+}
+
+.info-callout .icon { color: var(--accent); }
+.info-callout p { margin: 0; overflow-wrap: anywhere; }
+
+.mail-toast {
+  position: absolute;
+  z-index: 20;
+  top: calc(var(--topbar-height) + 0.65rem);
+  right: 0.85rem;
+  width: min(360px, calc(100% - 1.7rem));
+  display: grid;
+  gap: 0.5rem;
+  overflow-wrap: anywhere;
+  padding: 0.85rem;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-lg);
+  animation: toastIn 280ms var(--ease-spring);
+}
+
+.chat-main-column { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.chat-main-column > .chat-layout { flex: 1; }
+.workspace-view[hidden] { display: none; }
+
+.toast-stack {
+  position: absolute;
+  z-index: 20;
+  top: calc(var(--topbar-height) + 0.65rem);
+  right: 0.85rem;
+  width: min(360px, calc(100% - 1.7rem));
+  display: grid;
+  gap: 0.5rem;
+  pointer-events: none;
+}
+
+.toast-stack .mail-toast, .workbench-toast {
+  position: static;
+  width: 100%;
+  pointer-events: auto;
+}
+
+.workbench-toast {
+  display: flex;
+  align-items: start;
+  justify-content: space-between;
+  gap: 0.5rem;
+  overflow-wrap: anywhere;
+  padding: 0.75rem;
+  border: 1px solid var(--border-default);
+  border-inline-start: 3px solid #db545d;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-lg);
+}
+
+.mail-context {
+  flex-shrink: 0;
+  width: min(820px, 100% - 2rem);
+  max-height: min(35%, 18rem);
+  margin: 0.8rem auto 0;
+  overflow: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-xs);
+  overflow-wrap: anywhere;
+}
+
+.mail-context summary {
+  display: flex;
+  align-items: center;
+  gap: 0.58rem;
+  padding: 0.62rem 0.85rem;
+  cursor: pointer;
+  list-style: none;
+  font-size: 0.85rem;
+}
+.mail-context summary:hover { background-color: var(--bg-surface-subtle); }
+.mail-context summary > .icon { color: var(--accent); }
+.mail-context-body { padding: 0.72rem 0.85rem; border-top: 1px solid var(--border-subtle); }

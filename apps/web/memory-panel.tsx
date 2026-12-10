@@ -3,6 +3,7 @@ import type { MemoryDraft, MemoryKind, MemoryRecord } from '../../packages/share
 import { Icon } from './icons.js';
 import { useLifetime } from './hooks/use-lifetime.js';
 import { errorMessage, type Api } from './lib/api.js';
+import { optionalApi } from './lib/optional-api.js';
 
 const empty: MemoryDraft = { content: '', kind: 'fact', importance: 0.5, privacy_level: 'STANDARD' };
 const kinds: Record<MemoryKind, string> = {
@@ -27,11 +28,15 @@ type Run = {
   archived: number;
   created: number;
 };
+type MemoryStats = { archived: number; superseded: number; vectorized: number; pendingVector: number; embeddingModel: string | null };
 const privacy = { PUBLIC: '公开', STANDARD: '标准', SENSITIVE: '敏感', STRICT_LOCAL: '仅本地' };
 
 export function MemoryPanel({ api }: { api: Api }) {
   const [runs, setRuns] = useState<Run[]>([]);
   const [entries, setEntries] = useState<MemoryRecord[]>([]);
+  const [matches, setMatches] = useState<MemoryRecord[]>([]);
+  const [stats, setStats] = useState<MemoryStats>();
+  const [showSuperseded, setShowSuperseded] = useState(false);
   const [query, setQuery] = useState('');
   const [kindFilter, setKindFilter] = useState<'all' | MemoryKind>('all');
   const [draft, setDraft] = useState<MemoryDraft & { id?: string }>();
@@ -46,15 +51,30 @@ export function MemoryPanel({ api }: { api: Api }) {
   const saveLock = useRef(false);
   useEffect(() => {
     const controller = new AbortController();
+    const { signal } = controller;
+    void api<MemoryRecord[]>(route, 'GET', undefined, signal).then(rows => {
+      if (signal.aborted) return;
+      setEntries(rows);
+      setListError('');
+    }).catch(err => { if (!signal.aborted) setListError(errorMessage(err)); });
+    void optionalApi<MemoryStats>(route + '/stats', 'GET', undefined, signal)
+      .then(result => { if (!signal.aborted) setStats(result); })
+      .catch(() => { if (!signal.aborted) setStats(undefined); });
+    return () => controller.abort();
+  }, [api, revision]);
+
+  useEffect(() => {
+    if (!query.trim()) return;
+    const controller = new AbortController();
     const timer = setTimeout(() => {
       void api<MemoryRecord[]>(route + '?' + new URLSearchParams({ q: query }), 'GET', undefined, controller.signal)
         .then(rows => {
           if (controller.signal.aborted) return;
-          setEntries(rows);
+          setMatches(rows);
           setListError('');
         })
         .catch(err => { if (!controller.signal.aborted) setListError(errorMessage(err)); });
-    }, query ? 250 : 0);
+    }, 250);
     return () => { controller.abort(); clearTimeout(timer); };
   }, [api, query, revision]);
 
@@ -108,9 +128,13 @@ export function MemoryPanel({ api }: { api: Api }) {
     }
   };
 
-  const activeEntries = entries.filter(entry => entry.status !== 'archived');
-  const visibleEntries =
-    kindFilter === 'all' ? activeEntries : activeEntries.filter(entry => entry.kind === kindFilter);
+  const term = query.trim().toLowerCase();
+  const activeEntries = (term ? matches : entries).filter(entry => entry.status === 'active');
+  const superseded = entries.filter(entry => entry.status === 'superseded');
+  const displayed = showSuperseded
+    ? [...activeEntries, ...superseded.filter(entry => !term || entry.content.toLowerCase().includes(term))]
+    : activeEntries;
+  const visibleEntries = displayed.filter(entry => kindFilter === 'all' || entry.kind === kindFilter);
 
   return (
     <div className="page-scroll">
@@ -118,6 +142,16 @@ export function MemoryPanel({ api }: { api: Api }) {
         <div className="page-banner">
           <p>检索、编辑和管理长期记忆，支持按隐私等级隔离存储与夜间整理回溯。</p>
           <span className="pill neutral">共 {activeEntries.length} 条活跃记忆</span>
+        </div>
+
+        <div className="memory-stats" aria-label="记忆统计">
+          <span>已替代 {stats?.superseded ?? superseded.length}</span>
+          <span>已归档 {stats?.archived ?? entries.filter(entry => entry.status === 'archived').length}</span>
+          {stats && <>
+            <span>已向量化 {stats.vectorized}</span>
+            <span>待向量化 {stats.pendingVector}</span>
+            {stats.embeddingModel && <span>{stats.embeddingModel}</span>}
+          </>}
         </div>
 
         <div className="panel-toolbar">
@@ -170,6 +204,8 @@ export function MemoryPanel({ api }: { api: Api }) {
               </button>
             );
           })}
+          <button type="button" className={`chip${showSuperseded ? ' chip-active' : ''}`} aria-pressed={showSuperseded}
+            onClick={() => setShowSuperseded(show => !show)}>显示已替代</button>
         </div>
 
         {(error || listError || runError) && (

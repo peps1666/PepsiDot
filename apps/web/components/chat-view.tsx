@@ -255,10 +255,22 @@ type TurnProps = {
   onReviewTicket: (id: string) => void;
   onResolveItem: (id: string, status: 'DONE' | 'FAILED') => void;
   onRetry: (turn: string) => void;
+  onResubmit: (text: string, localOnly: boolean) => void;
 };
 
+const eventTime = (event: Event) => (event as Event & { at?: string }).at;
+
+function MessageTime({ at }: { at?: string }) {
+  if (!at) return null;
+  const date = new Date(at);
+  if (!Number.isFinite(+date)) return null;
+  return <time className="message-time" dateTime={at} title={date.toLocaleString('zh-CN')}>
+    {date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })}
+  </time>;
+}
+
 const TurnItem = memo(function TurnItem({
-  turn, highlighted, isLast, busy, connected, mutations, tickets, unattached, onUndo, onReviewTicket, onResolveItem, onRetry,
+  turn, highlighted, isLast, busy, connected, mutations, tickets, unattached, onUndo, onReviewTicket, onResolveItem, onRetry, onResubmit,
 }: TurnProps) {
   const output: ReactNode[] = [];
   let buffer = '';
@@ -355,10 +367,14 @@ const TurnItem = memo(function TurnItem({
     }
   }
   flush();
+  const response = turn.records.find(record => record.type === 'delta' && eventTime(record));
+  const datedRecord = response ?? turn.records.find(record => record.type !== 'steer' && eventTime(record));
+  const assistantAt = datedRecord ? eventTime(datedRecord) : eventTime(turn.start);
+  const resubmit = () => onResubmit(turn.start.text, turn.records.some(record => record.type === 'privacy' && record.privacy === 'STRICT_LOCAL'));
   return (
     <article className="turn" id={'turn-' + turn.start.turn} data-highlighted={highlighted} key={turn.start.turn}>
       <div className="user-row">
-        <p className="bubble">{turn.start.text}</p>
+        <p className="bubble"><span>{turn.start.text}</span><MessageTime at={eventTime(turn.start)} /></p>
       </div>
       <div className="assistant">
         <div className="assistant-header">
@@ -366,7 +382,12 @@ const TurnItem = memo(function TurnItem({
             <BrandMark />
           </span>
           <span className="assistant-name">PepsiDot</span>
-              {assistantText && <CopyButton text={assistantText} label="复制回复" className="reply-copy" />}
+          <MessageTime at={assistantAt} />
+          {(assistantText || turn.status === 'finished' || turn.status === 'cancelled') && <div className="reply-actions">
+            {assistantText && <CopyButton text={assistantText} label="复制回复" className="reply-copy" />}
+            {(turn.status === 'finished' || turn.status === 'cancelled') && <button type="button" className="btn-sm ghost"
+              disabled={busy || !connected} onClick={resubmit}>重新生成</button>}
+          </div>}
         </div>
         {output}
         {Object.values(tickets)
@@ -398,6 +419,10 @@ const TurnItem = memo(function TurnItem({
             {isLast && <button type="button" className="btn-sm" disabled={busy || !connected} onClick={() => onRetry(turn.start.turn)}>继续对话</button>}
           </p>
         )}
+        {turn.status === 'failed' && <div className="turn-banner red">
+          <Icon name="alert" /><span>回复失败</span>
+          <button type="button" className="btn-sm" disabled={busy || !connected} onClick={resubmit}>重试</button>
+        </div>}
         {isLast &&
           unattached.map(change => (
               <DiffCard key={change.id} mutation={change} undo={() => onUndo(change)} />
@@ -427,6 +452,7 @@ export function ChatView({
   highlightedTurn,
   onEarlier,
   onRetry,
+  onResubmit,
   mutations,
   tickets,
   privacy,
@@ -453,6 +479,7 @@ export function ChatView({
   highlightedTurn?: string;
   onEarlier?: () => Promise<unknown>;
   onRetry: (turn: string) => void;
+  onResubmit: (text: string, localOnly: boolean) => void;
   mutations: Record<string, Mutation>;
   tickets: Record<string, Ticket>;
   privacy: Privacy;
@@ -608,8 +635,8 @@ export function ChatView({
               turn={turn}
               highlighted={highlightedTurn === turn.start.turn}
               isLast={turn === last}
-              busy={turn === last && busy}
-              connected={turn === last && connected}
+              busy={busy}
+              connected={connected}
               mutations={visibleMutations}
               tickets={visibleTickets}
               unattached={turn === last ? unattached : noMutations}
@@ -617,6 +644,7 @@ export function ChatView({
               onReviewTicket={onReviewTicket}
               onResolveItem={onResolveItem}
               onRetry={onRetry}
+              onResubmit={onResubmit}
             />)}
             {searchStatus && <p className="muted" role="status">{searchStatus}</p>}
             {query && filteredTurns.length === 0 && <p className="panel-empty">没有匹配「{filter}」的对话轮次</p>}

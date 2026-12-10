@@ -10,6 +10,10 @@ export function registerSchedule(app: Hono, scheduler: Scheduler) {
     return c.json(scheduler.upsert(body.job, body.confirmL2), 201);
   });
   app.post('/api/schedule/:id/pause', c => c.json({ paused: scheduler.pause(c.req.param('id')) }));
+  app.post('/api/schedule/:id/run', async c => {
+    const runId = await scheduler.runNow(c.req.param('id'));
+    return c.json({ accepted: true, runId }, 202);
+  });
   app.post('/api/schedule/:id/resume', c => {
     const id = c.req.param('id');
     if (!scheduler.list().some(job => job.id === id)) throw new HttpError(404, '任务不存在');

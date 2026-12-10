@@ -1,0 +1,289 @@
+/* Segmented controls and native selects */
+.segmented-control {
+  display: inline-grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  position: relative;
+  padding: 3px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 999px;
+  background: var(--bg-surface-hover);
+}
+
+.segmented-control::before {
+  content: '';
+  position: absolute;
+  inset: 3px auto 3px 3px;
+  width: calc((100% - 6px) / 2);
+  border-radius: 999px;
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-xs);
+  pointer-events: none;
+  transform: translateX(0);
+  transition: transform 240ms var(--ease-spring), background-color var(--dur-base) ease;
+}
+
+.segmented-control[data-index="1"]::before { transform: translateX(100%); }
+
+.segmented-control button {
+  position: relative;
+  min-height: 32px;
+  border-color: transparent;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ink-secondary);
+  transition: color 200ms var(--ease-standard), transform 110ms var(--ease-standard);
+}
+
+.segmented-control button:hover:not(:disabled) {
+  border-color: transparent;
+  background: transparent;
+  color: var(--ink-primary);
+}
+
+.segmented-control button[aria-pressed="true"] {
+  color: var(--accent-ink);
+}
+
+.ui-select, .field select {
+  appearance: none;
+  min-width: 0;
+  min-height: 32px;
+  padding: 0.35rem 2rem 0.35rem 0.65rem;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm);
+  background-color: var(--bg-surface);
+  background-image: linear-gradient(45deg, transparent 50%, var(--ink-muted) 50%),
+    linear-gradient(135deg, var(--ink-muted) 50%, transparent 50%);
+  background-position: right 15px center, right 10px center;
+  background-size: 5px 5px;
+  background-repeat: no-repeat;
+  transition: background-color var(--dur-base) ease, border-color var(--dur-base) ease,
+    color var(--dur-base) ease, box-shadow var(--dur-fast) var(--ease-standard);
+}
+
+.ui-select:focus-visible {
+  border-color: var(--accent);
+  outline: none;
+  box-shadow: 0 0 0 3px var(--accent-ring);
+}
+
+/* Conversation history */
+button.history-toggle[aria-expanded="true"], button.history-toggle[aria-expanded="true"]:hover:not(:disabled) {
+  border-color: var(--accent-soft-border);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+
+.history-rail-wrap {
+  grid-area: 1 / 2 / 3;
+  width: 0;
+  min-height: 0;
+  overflow: hidden;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transform: translateX(16px);
+  transition: width 280ms var(--ease-standard), opacity 280ms var(--ease-standard),
+    transform 280ms var(--ease-standard), visibility 0s 280ms;
+}
+
+.history-rail-wrap[data-open="true"] {
+  width: var(--history-width);
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transform: translateX(0);
+  transition-delay: 0s;
+}
+
+.history-rail {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  width: var(--history-width);
+  height: 100%;
+  background: var(--bg-sidebar);
+  border-left: 1px solid var(--border-subtle);
+}
+
+.history-rail-wrap[data-open="false"] .history-rail { border-left-color: transparent; }
+
+.history-rail-header strong {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.95rem;
+}
+
+.history-rail-header strong .icon { color: var(--ink-muted); }
+.history-rail > .segmented-control, .rail-alert { margin-inline: 0.85rem; }
+.history-rail button, .history-rail input, .history-rail select { font-size: 0.78rem; }
+
+.rail-panel {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 0.55rem;
+  min-height: 0;
+}
+
+.rail-controls {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  margin-inline: 0.85rem;
+}
+
+.rail-controls .search-field, .rail-controls > select { flex: 1; min-width: 0; }
+.rail-controls .search-field, .rail-new { height: 34px; }
+.rail-new { padding-inline: 0.58rem; }
+.rail-new .icon { width: 14px; height: 14px; color: var(--accent); }
+.rail-controls .search-field .icon-button { flex: none; }
+
+.rail-archived {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding-inline: 0.22rem;
+  color: var(--ink-secondary);
+  font-size: 0.78rem;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.rail-archived input { margin: 0; width: 14px; height: 14px; accent-color: var(--accent); }
+.rail-scroll { overflow: auto; min-height: 0; padding: 0.2rem 0.85rem 0.8rem; overscroll-behavior: contain; }
+.rail-scroll h3 { font-size: 0.75rem; margin: 0.7rem 0 0.38rem; color: var(--ink-muted); }
+.rail-scroll .panel-empty { margin-top: 0.3rem; padding: 1rem 0.65rem; }
+
+.rail-item {
+  position: relative;
+  padding: 0.22rem;
+  margin-bottom: 0.45rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: 11px;
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-xs);
+}
+
+.rail-item[data-active="true"] {
+  border-color: var(--accent-soft-border);
+  background-color: var(--accent-soft);
+}
+
+.rail-item[data-active="true"]::before {
+  content: '';
+  position: absolute;
+  inset: 11px auto 11px 0;
+  width: 3px;
+  border-radius: 999px;
+  background: var(--accent);
+}
+
+.rail-link {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  justify-content: stretch;
+  gap: 0.28rem;
+  width: 100%;
+  padding: 0.44rem 0.53rem 0.35rem;
+  border: 0;
+  background: transparent;
+  text-align: left;
+}
+
+.rail-link:hover:not(:disabled) { background: transparent; }
+.rail-link strong, .rail-link span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rail-link strong { font-size: 0.84rem; }
+.rail-link span { color: var(--ink-secondary); font-weight: 450; }
+.rail-link small, .outline-link small { color: var(--ink-muted); font-variant-numeric: tabular-nums; }
+.rail-actions { display: flex; gap: 0.15rem; flex-wrap: wrap; padding: 0 0.26rem 0.14rem; }
+
+.rail-actions button {
+  min-height: 24px;
+  padding: 0.16rem 0.44rem;
+  font-size: 0.72rem;
+  border-color: transparent;
+  background: transparent;
+  color: var(--ink-muted);
+  opacity: 0.65;
+  transition: opacity var(--dur-fast) var(--ease-standard), background-color var(--dur-base) ease,
+    color var(--dur-base) ease, transform 110ms var(--ease-standard);
+}
+
+.rail-item:hover .rail-actions button, .rail-item:focus-within .rail-actions button,
+.rail-item[data-active="true"] .rail-actions button { opacity: 1; }
+
+.rail-actions button:hover:not(:disabled), .rail-actions button:focus-visible {
+  border-color: transparent;
+  background-color: var(--bg-surface-hover);
+  color: var(--ink-primary);
+}
+
+.rail-rename { margin: 0 0.2rem 0.16rem; gap: 0.25rem; }
+.rail-rename input {
+  flex: 1;
+  min-width: 0;
+  min-height: 30px;
+  padding-inline: 0.45rem;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+}
+.rail-rename button { min-height: 30px; padding-inline: 0.38rem; }
+
+.outline-list { display: flex; flex-direction: column; gap: 0.45rem; }
+.outline-link {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  justify-items: start;
+  gap: 0.28rem 0.55rem;
+  padding: 0.62rem;
+  border-color: var(--border-subtle);
+  border-radius: 11px;
+  text-align: left;
+  box-shadow: var(--shadow-xs);
+}
+
+.outline-index {
+  grid-row: span 2;
+  align-self: start;
+  min-width: 25px;
+  padding: 0.22rem;
+  border-radius: 6px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+.outline-text {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  line-height: 1.4;
+}
+
+.outline-link small { grid-column: 2; }
+.history-backdrop { display: none; }
+
+.sidebar-backdrop, .history-backdrop {
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  backdrop-filter: blur(0);
+  transition: opacity 300ms var(--ease-out-expo), backdrop-filter 300ms var(--ease-out-expo), visibility 0s 300ms;
+}
+
+.shell[data-menu-open="true"] .sidebar-backdrop, .history-backdrop[data-open="true"] {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  backdrop-filter: blur(4px);
+  transition-delay: 0s;
+}
+
+.rail-actions button { min-height: 36px; }

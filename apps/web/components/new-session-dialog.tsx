@@ -5,9 +5,11 @@ import { Icon } from '../icons.js';
 import { api, errorMessage } from '../lib/api.js';
 import { Modal } from './modal.js';
 
-export function NewSessionDialog({ onClose, onCreated }: { onClose: () => void; onCreated: (session: SessionSummary) => void }) {
+export function NewSessionDialog({ initialPrivate = false, onClose, onCreated }: {
+  initialPrivate?: boolean; onClose: () => void; onCreated: (session: SessionSummary) => void;
+}) {
   const [title, setTitle] = useState('');
-  const [privateSession, setPrivateSession] = useState(false);
+  const [privateSession, setPrivateSession] = useState(initialPrivate);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const lifetime = useLifetime();

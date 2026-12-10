@@ -11,6 +11,7 @@ import { HttpError } from '../http-error.js';
 export const minute = 60_000;
 export const hour = 60 * minute;
 const consolidation = 'consolidation';
+const builtinIds = ['heartbeat', consolidation];
 const retry = [minute, 5 * minute, 15 * minute, hour];
 const retention = 4 * 24 * hour;
 const maxDeliveryAttempts = 8;
@@ -118,7 +119,9 @@ export class Scheduler {
       if (existing && this.store.db.prepare("SELECT 1 FROM job_runs WHERE job_id=? AND outcome='running'").get(id)) {
         throw new HttpError(409, '任务正在执行');
       }
-      if (!existing && this.list().length >= 50) throw new HttpError(429, '任务上限为 50');
+      if (!existing && this.list().filter(job => !builtinIds.includes(job.id)).length >= 50) {
+        throw new HttpError(429, '任务上限为 50');
+      }
       let next: number;
       if (input.kind === 'cron') {
         if (input.cron_expr.trim().split(/\s+/).length !== 5) throw new HttpError(400, '请输入五字段 Cron 表达式');
@@ -171,6 +174,35 @@ export class Scheduler {
   runs(jobId: string, limit = 50) {
     return this.store.db.prepare<[string, number], JobRun>('SELECT * FROM job_runs WHERE job_id=? ORDER BY started_at DESC, rowid DESC LIMIT ?')
       .all(jobId, Math.min(200, Math.max(1, Math.trunc(limit) || 50)));
+  }
+
+  async runNow(id: string) {
+    const db = this.store.db;
+    const available = () => {
+      if (this.stopped) throw new HttpError(503, '调度器正在关闭');
+      const job = db.prepare<[string], Job>('SELECT * FROM scheduled_jobs WHERE id=?').get(id);
+      if (!job) throw new HttpError(404, '任务不存在');
+      if (db.prepare("SELECT 1 FROM job_runs WHERE job_id=? AND outcome='running'").get(id)) {
+        throw new HttpError(409, '任务正在执行');
+      }
+      return job;
+    };
+    let job = available();
+    if (job.requires_network) {
+      const online = await Promise.resolve().then(() => this.options.online()).catch(() => false);
+      // The regular scheduler or another request may have started while checking connectivity.
+      job = available();
+      if (job.requires_network && !online) throw new HttpError(503, '任务需要网络，当前离线');
+    }
+    const runId = randomUUID();
+    const now = this.now();
+    db.transaction(() => {
+      db.prepare("INSERT INTO job_runs(id,job_id,scheduled_at,started_at,is_catchup,outcome) VALUES (?,?,?,?,0,'running')")
+        .run(runId, id, now, now);
+      db.prepare('UPDATE scheduled_jobs SET last_run_at=? WHERE id=?').run(now, id);
+    })();
+    this.track(this.runJob(job, runId, now, false, 0, now));
+    return runId;
   }
 
   delete(id: string) {
@@ -343,6 +375,7 @@ export class Scheduler {
       const prompt = heartbeat ? this.options.heartbeatText().trim() : job.prompt;
       if (job.id === consolidation && this.options.consolidate) {
         await this.options.consolidate();
+        outcome = 'succeeded';
         return;
       }
       if (!prompt) return;
@@ -437,31 +470,33 @@ export class Scheduler {
         const previous = morning && !this.inDnd(now) ? this.store.db.prepare<[string, number, number, Privacy], Notification>(`
           SELECT * FROM outbound_outbox WHERE status='pending' AND defer_reason='dnd' AND target_channel=?
           AND expires_at>? AND next_attempt_at<=? AND json_extract(payload_json,'$.privacy')=? ORDER BY created_at
-        `).all(destination, now, now, notice.privacy).filter(row => !this.sending.has(row.id)) : [];
-        const message = previous.length ? { ...notice, text: notice.text + '\n\n免打扰期间的通知\n' +
-          previous.map(row => '- ' + (JSON.parse(row.payload_json) as Notice).text).join('\n') } : notice;
+        `).all(destination, now, now, notice.privacy) : [];
         this.sending.delete(id);
-        await this.sendRows(destination, [id], message, 'delivered', previous.map(row => row.id));
+        await this.sendRows(destination, [id], notice, 'delivered', previous);
       } finally { this.sending.delete(id); }
     }));
   }
 
   private async sendRows(destination: Notification['target_channel'], ids: string[], notice: Notice, status: 'delivered' | 'merged',
-    extra: string[] = []) {
-    const all = [...ids, ...extra];
+    extra: Notification[] = []) {
     const pending = this.store.db.prepare(
       "SELECT 1 FROM outbound_outbox WHERE id=? AND status='pending' AND expires_at>? AND next_attempt_at<=?",
     );
     const now = this.now();
-    if (all.some(id => this.sending.has(id) || !pending.get(id, now, now))) return;
+    const claimable = (id: string) => !this.sending.has(id) && Boolean(pending.get(id, now, now));
+    if (!ids.every(claimable)) return;
+    const merged = extra.filter(row => claimable(row.id));
+    const all = [...ids, ...merged.map(row => row.id)];
     all.forEach(id => this.sending.add(id));
     try {
+      if (merged.length) notice = { ...notice, text: notice.text + '\n\n免打扰期间的通知\n' +
+        merged.map(row => '- ' + (JSON.parse(row.payload_json) as Notice).text).join('\n') };
       await this.options.send(destination, notice);
       const db = this.store.db;
       db.transaction(() => {
         const update = db.prepare('UPDATE outbound_outbox SET status=? WHERE id=?');
         for (const id of ids) update.run(status, id);
-        for (const id of extra) update.run('merged', id);
+        for (const row of merged) update.run('merged', row.id);
         if (destination === 'web') {
           if (status === 'merged') {
             const now = this.now();

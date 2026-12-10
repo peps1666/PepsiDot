@@ -5,6 +5,10 @@ import { sessionName } from './validation.js';
 
 const maxBufferedBytes = 4 * 1024 * 1024;
 
+export function liveData<T extends object>(event: T & { at?: string }) {
+  return JSON.stringify({ ...event, at: event.at ?? new Date().toISOString() });
+}
+
 export function sendSocket(socket: WebSocket, data: string) {
   if (socket.readyState !== WebSocket.OPEN) return;
   if (socket.bufferedAmount > maxBufferedBytes) socket.terminate();

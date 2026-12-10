@@ -37,7 +37,7 @@ import { Skills } from '../../packages/tools/skills.js';
 import type { readWebPage } from '../../packages/tools/web.js';
 import { Workspace, WorkspaceMutationJournal } from '../../packages/tools/workspace.js';
 import { createApp } from './app.js';
-import { attachWebSockets, sendSocket } from './ws.js';
+import { attachWebSockets, liveData, sendSocket } from './ws.js';
 import { SessionLane } from './lane.js';
 import { Scheduler, jobInput } from './scheduler/scheduler.js';
 
@@ -99,7 +99,7 @@ function assemble(
   const publish = (session: string, event: Event) => {
     if (event.type === 'approval') publishApproval?.(event.ticket);
     if (event.type === 'done') extractor?.wake();
-    const data = JSON.stringify(event);
+    const data = liveData(event);
     for (const [socket, key] of clients) if (key === session) sendSocket(socket, data);
   };
   const publishTicket = (ticket: Ticket) => {
@@ -138,8 +138,11 @@ function assemble(
     }),
     targets: target => [...channels.targets(target)],
     send: async (target, notice) => {
-      if (target === 'web' && notice.mail) {
-        const data = JSON.stringify(notice.mail);
+      if (target === 'web') {
+        // Mail clients already consume this envelope as-is.
+        const data = notice.mail ? JSON.stringify(notice.mail) : liveData({
+          type: 'notification', source: 'system', urgency: notice.urgency, text: notice.text, turn: notice.turn ?? null,
+        });
         for (const socket of clients.keys()) sendSocket(socket, data);
       }
       await channels.notify(target, notice, notice.text);
@@ -150,15 +153,20 @@ function assemble(
       const promise = new Promise<BackgroundResult>(done => { resolve = done; });
       const vault = new PiiVault();
       let text = '';
+      let stepText = '';
       let privacy: Privacy = 'PUBLIC';
       let budgetSkipped = false;
       enqueue(session, input, false, event => {
-        if (event.type === 'delta') text += event.text;
+        if (event.type === 'delta') {
+          text += event.text;
+          stepText += event.text;
+        }
+        if (event.type === 'tool') stepText = '';
         if (event.type === 'privacy') privacy = event.privacy;
         if (event.type === 'error' && /预算|付费请求|单价/.test(event.text)) budgetSkipped = true;
         if (event.type === 'done') {
           const turn = store.db.prepare('SELECT 1 FROM turns WHERE id=?').get(event.turn) ? event.turn : undefined;
-          resolve({ turn, text: vault.mask(text), privacy, status: event.status, budgetSkipped });
+          resolve({ turn, text: vault.mask(stepText || text), privacy, status: event.status, budgetSkipped });
         }
       }, undefined, background, () => resolve({ text: '', privacy: 'PUBLIC', status: 'cancelled' }));
       return promise;
@@ -207,7 +215,7 @@ function assemble(
     };
   };
   const app = createApp({
-    approval, publishTicket, registry, scheduler, ledger, store, state, lane, clients, enqueue,
+    approval, publishTicket, publish, registry, vaults, scheduler, ledger, store, state, lane, clients, enqueue,
     consolidate, extractor, memories, journal, profile, home, workspace, config, options,
   });
   return { app, state, lane, clients, store, home, memories, approval, scheduler, ledger, vaults, consolidate, registry,

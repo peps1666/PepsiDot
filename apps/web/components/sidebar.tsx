@@ -1,3 +1,4 @@
+import type { MouseEvent } from 'react';
 import type { SessionSummary } from '../../../packages/shared/protocol.js';
 import { BrandMark, Icon } from '../icons.js';
 import type { ProfileName } from './profile-view.js';
@@ -21,17 +22,19 @@ type Props = {
   filter: string;
   workspace: string;
   session: string;
+  unreadMail: number;
   onTheme: () => void;
   onCloseMenu: () => void;
   onSession: (key: string) => void;
   onNew: () => void;
   onView: (view: View) => void;
   onFilter: (filter: string) => void;
+  onExportMarkdown: (event: MouseEvent<HTMLAnchorElement>) => void;
 };
 
 export function Sidebar({
-  theme, view, sessionKey, sessionInfo, recentSessions, filter, workspace, session,
-  onTheme, onCloseMenu, onSession, onNew, onView, onFilter,
+  theme, view, sessionKey, sessionInfo, recentSessions, filter, workspace, session, unreadMail,
+  onTheme, onCloseMenu, onSession, onNew, onView, onFilter, onExportMarkdown,
 }: Props) {
   return <>
     <div className="sidebar-backdrop" onClick={() => onCloseMenu()} aria-hidden="true" />
@@ -104,6 +107,7 @@ export function Sidebar({
           <button type="button" className={`nav-item${view.kind === 'apps' ? ' nav-active' : ''}`}
             onClick={() => onView({ kind: 'apps' })}>
             <Icon name="folder" /><span className="nav-item-label">已连接应用</span>
+            {unreadMail > 0 && <small className="pill amber" aria-hidden="true">{unreadMail}</small>}
           </button>
           <button
             type="button"
@@ -135,14 +139,14 @@ export function Sidebar({
           <div className="nav-section-header">
             <span className="nav-label">画像</span>
           </div>
-          {(['SOUL.md', 'USER.md'] as const).map(name => (
+          {(['SOUL.md', 'USER.md', 'HEARTBEAT.md'] as const).map(name => (
             <button
               key={name}
               type="button"
               className={`nav-item${view.kind === 'profile' && view.name === name ? ' nav-active' : ''}`}
               onClick={() => { if (view.kind !== 'profile' || view.name !== name) onView({ kind: 'profile', name }); }}
             >
-              <Icon name={name === 'SOUL.md' ? 'file' : 'person'} />
+              <Icon name={name === 'USER.md' ? 'person' : name === 'HEARTBEAT.md' ? 'clock' : 'file'} />
               <span className="nav-item-label">{name}</span>
             </button>
           ))}
@@ -173,6 +177,10 @@ export function Sidebar({
             <a className="btn-link transcript-link" href={session + '/transcript'} download>
               <Icon name="download" />
               导出会话记录
+            </a>
+            <a className="btn-link transcript-link" href={session + '/transcript?format=md'} download onClick={onExportMarkdown}>
+              <Icon name="download" />
+              导出 Markdown
             </a>
           </div>
           <div className="workspace-path" title={workspace || '等待连接'}>

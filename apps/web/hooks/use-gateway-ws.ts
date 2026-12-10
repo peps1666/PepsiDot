@@ -13,7 +13,8 @@ export type HistoryPage = {
   mail?: MailDigest;
 };
 type Snapshot = HistoryPage & { type: 'snapshot' };
-type GatewayMessage = Event | Snapshot | MailNotification;
+type SystemNotification = { type: 'notification'; source: 'system'; urgency: 'normal' | 'urgent'; text: string; turn: string | null };
+type GatewayMessage = Event | Snapshot | MailNotification | SystemNotification;
 
 export function mergeSnapshot(previous: Event[], snapshot: Event[]) {
   const incoming = new Map<string, Event[]>();

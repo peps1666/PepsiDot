@@ -6,43 +6,79 @@ import { createInterface } from 'node:readline/promises';
 import { open, unlink, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
+import { parseArgs } from 'node:util';
 import WebSocket from 'ws';
 import { listenGateway } from '../gateway/server.js';
+import { installFileLogger, type LogLevel } from '../gateway/logger.js';
+import { sessionName } from '../gateway/validation.js';
 import { configHome, loadConfig } from '../../packages/shared/config.js';
-import type { Event } from '../../packages/shared/protocol.js';
+import { version, type Event } from '../../packages/shared/protocol.js';
 
 import { exportBackup, restoreBackup } from './backup.js';
-import { daemon, startupPidFile } from './daemon.js';
-import { doctor, health, init, passphrase } from './maintenance.js';
+import { daemon, daemonRegistration, startupPidFile } from './daemon.js';
+import { doctor, health, init, logs, passphrase, status } from './maintenance.js';
 
 const [action, ...args] = process.argv.slice(2);
+const entry = fileURLToPath(import.meta.url);
+const gatewayOffline = '无法连接本地网关，请先运行 pepsidot start';
+
+const help = `PepsiDot ${version}
+
+用法 pepsidot <命令> [选项]
+  init                                 初始化本地配置
+  doctor [--strict]                    检查运行环境
+  start                                启动网关
+  status [--json]                      查看网关和应用状态
+  logs [-n <行数>] [--level error|warn|info] [--json]
+  daemon install | uninstall | status | restart
+  chat [--session <id>] [--strict] [消息]
+  backup export <archive> [--encrypt] | restore <archive>
+  --version, -v                        显示版本
+  --help, -h                           显示帮助
+
+交互聊天输入 /exit 退出。`;
 
 async function chat() {
   const { config } = loadConfig();
-  const strict = args.includes('--strict');
-  const text = args.filter(arg => arg !== '--strict').join(' ').trim();
+  let session = 'main';
+  let strict = false;
+  const words: string[] = [];
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index];
+    if (arg === '--strict') strict = true;
+    else if (arg === '--session') {
+      const requested = sessionName.safeParse(args[++index]);
+      if (!requested.success) throw new Error('--session 需要有效的会话 ID');
+      session = requested.data;
+    } else words.push(arg);
+  }
+  const text = words.join(' ').trim();
   const url = `http://127.0.0.1:${config.port}`;
+  const sessionPath = `/api/sessions/${encodeURIComponent(session)}`;
   const api = async (path: string, body?: object) => {
     const response = await fetch(url + path, {
       method: body ? 'POST' : 'GET', headers: { 'x-pepsidot': '1', 'content-type': 'application/json' },
       body: body ? JSON.stringify(body) : undefined,
       signal: AbortSignal.timeout(10_000),
-    });
-    if (!response.ok) throw new Error('本地网关拒绝了请求');
+    }).catch(() => { throw new Error(gatewayOffline); });
+    if (!response.ok) {
+      const payload = await response.json().catch(() => null) as { error?: unknown } | null;
+      throw new Error(typeof payload?.error === 'string' ? payload.error : '本地网关拒绝了请求');
+    }
   };
   await api('/api/health');
-  const socket = new WebSocket(`ws://127.0.0.1:${config.port}/ws?session=main`);
+  const socket = new WebSocket(`ws://127.0.0.1:${config.port}/ws?session=${encodeURIComponent(session)}`, { handshakeTimeout: 10_000 });
   socket.on('error', () => socket.terminate());
-  await once(socket, 'open');
+  await once(socket, 'open').catch(() => { throw new Error(gatewayOffline); });
   const idle = new AbortController();
   let sending = false;
   const stop = () => {
     if (!sending) idle.abort();
-    else void api('/api/sessions/main/cancel', {}).catch(() => socket.terminate());
+    else void api(sessionPath + '/cancel', {}).catch(() => socket.terminate());
   };
   process.on('SIGINT', stop);
   const send = (text: string) => /^(?:停|停止|取消|\/stop)$/i.test(text)
-    ? api('/api/sessions/main/cancel', {})
+    ? api(sessionPath + '/cancel', {})
     : new Promise<void>((resolve, reject) => {
     const requestId = randomUUID();
     let turn: string | undefined;
@@ -74,7 +110,7 @@ async function chat() {
     };
     socket.on('message', receive);
     socket.once('close', disconnected);
-    void api('/api/sessions/main/chat', { text, strict, requestId }).catch(error => { clear(); reject(error); });
+    void api(sessionPath + '/chat', { text, strict, requestId }).catch(error => { clear(); reject(error); });
   });
   const submit = async (input: string) => {
     sending = true;
@@ -103,18 +139,27 @@ async function chat() {
 }
 
 async function worker(home?: string, startup = false) {
-  const gateway = await listenGateway({home});
+  const log = installFileLogger(home ?? configHome());
+  log('info', 'gateway starting', { pid: process.pid });
+  const gateway = await listenGateway({home}).catch(error => {
+    log('error', 'gateway startup failed', error);
+    throw error;
+  });
   const pidFile = startup ? startupPidFile(gateway.home) : undefined;
-  if (pidFile) {
-    try { await writeFile(pidFile,String(process.pid)); }
-    catch (error) { await gateway.close(); throw error; }
+  if (pidFile) try { await writeFile(pidFile,String(process.pid)); }
+  catch (error) {
+    log('error', 'gateway startup failed', error);
+    await gateway.close();
+    throw error;
   }
   let stopping = false;
   const stop = () => {
     if (stopping) return;
     stopping = true;
+    log('info', 'gateway stopping');
     void gateway.close().then(() => { if (pidFile) return unlink(pidFile).catch(error => { if (error.code !== 'ENOENT') throw error; }); })
-      .catch(() => { process.exitCode = 1; }).finally(() => {
+      .then(() => log('info', 'gateway stopped'))
+      .catch(error => { log('error', 'gateway shutdown failed', error); process.exitCode = 1; }).finally(() => {
       if (process.connected) process.disconnect?.();
     });
   };
@@ -124,6 +169,7 @@ async function worker(home?: string, startup = false) {
     process.once('disconnect', stop);
     process.on('message', message => { if (message === 'stop') stop(); });
   }
+  log('info', 'gateway started', { pid: process.pid, port: gateway.port });
   console.log(`PepsiDot 已启动 http://127.0.0.1:${gateway.port}`);
   process.send?.('ready');
 }
@@ -148,7 +194,7 @@ async function supervisedStart() {
     while (!stopped) {
       const launch = Date.now();
       let ready = false;
-      child = fork(fileURLToPath(import.meta.url), ['gateway-worker'], { windowsHide: true });
+      child = fork(entry, ['gateway-worker'], { windowsHide: true });
       child.on('message', message => { if (message === 'ready') ready = true; });
       const [code] = await once(child, 'exit') as [number | null, NodeJS.Signals | null];
       child = undefined;
@@ -170,7 +216,9 @@ async function supervisedStart() {
 }
 
 try {
-  if (action === 'start') {
+  if (action === '--version' || action === '-v') {
+    console.log(version);
+  } else if (action === 'start') {
     await supervisedStart();
   } else if (action === 'gateway-worker' && (process.send || args.includes('--standalone'))) {
     const at = args.indexOf('--home');
@@ -180,14 +228,28 @@ try {
     await init();
   } else if (action === 'doctor') {
     await doctor(args.includes('--strict'));
+  } else if (action === 'status') {
+    const { values } = parseArgs({ args, options: { json: { type: 'boolean' } } });
+    const { home, workspace, config } = loadConfig();
+    await status(config.port, workspace, await daemonRegistration(entry, home, config.port), Boolean(values.json));
+  } else if (action === 'logs') {
+    const { values } = parseArgs({ args, options: {
+      lines: { type: 'string', short: 'n', default: '50' }, level: { type: 'string' }, json: { type: 'boolean' },
+    } });
+    const lines = Number(values.lines);
+    if (!/^\d+$/.test(values.lines) || !Number.isSafeInteger(lines)) throw new Error('-n 需要非负整数');
+    if (values.level !== undefined && !['error', 'warn', 'info'].includes(values.level)) {
+      throw new Error('--level 需要 error、warn 或 info');
+    }
+    await logs(configHome(), lines, values.level as LogLevel | undefined, Boolean(values.json));
   } else if (action === 'daemon') {
     const { home,config } = loadConfig();
     if (args[0] === 'status') {
-      try { console.log(await daemon('status',fileURLToPath(import.meta.url),home,config.port)); }
-      catch { console.log('未找到已注册的 PepsiDot 守护任务'); }
+      const service = await daemonRegistration(entry, home, config.port);
+      console.log(service.detail ?? '未找到已注册的 PepsiDot 守护任务');
       const running = await health(config.port);
       console.log(running ? '网关在线，PID '+running.pid : '网关未响应');
-    } else console.log(await daemon(args[0],fileURLToPath(import.meta.url),home,config.port));
+    } else console.log(await daemon(args[0],entry,home,config.port));
   } else if (action === 'backup') {
     const [operation,archive,...flags] = args;
     if (!archive || !['export','restore'].includes(operation) || flags.some(flag=>flag!=='--encrypt') ||
@@ -211,7 +273,7 @@ try {
   } else if (action === 'chat') {
     await chat();
   } else {
-    console.log('pepsidot init | doctor | start\npepsidot daemon install | uninstall | status\npepsidot backup export <archive> [--encrypt] | restore <archive>\npepsidot chat [--strict] [消息]\n交互模式输入 /exit 退出。');
+    console.log(help);
   }
 } catch (error) {
   process.stderr.write(`${error instanceof Error ? error.message : 'PepsiDot 启动失败'}\n`);

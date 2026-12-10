@@ -1,14 +1,19 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { Icon } from '../icons.js';
-import { api, errorMessage } from '../lib/api.js';
+import { ApiError, api, errorMessage } from '../lib/api.js';
+import { optionalApi } from '../lib/optional-api.js';
 import { useLifetime } from '../hooks/use-lifetime.js';
 
-export type ProfileName = 'SOUL.md' | 'USER.md';
+export type ProfileName = 'SOUL.md' | 'USER.md' | 'HEARTBEAT.md';
 
 const descriptions: Record<ProfileName, string> = {
   'SOUL.md': '定义 PepsiDot 的行为准则、回复风格与协作边界。保存后将在下一轮对话中自动生效。',
   'USER.md': '记录你的个人背景、常用技术栈与工作习惯，帮助智能体提供更贴合的本地协助。',
+  'HEARTBEAT.md': '编辑心跳巡检的检查事项，保存后将在下一次心跳巡检中生效。',
 };
+
+const profileError = (name: ProfileName, error: unknown) => name === 'HEARTBEAT.md' && error instanceof ApiError && error.status === 404
+  ? '当前网关尚不支持编辑 HEARTBEAT.md' : errorMessage(error);
 
 export function ProfileView({
   name,
@@ -25,21 +30,24 @@ export function ProfileView({
   const [saving, setSaving] = useState(false);
   const [status, setStatus] = useState('');
   const [error, setError] = useState('');
+  const heartbeat = name === 'HEARTBEAT.md';
 
   useEffect(() => {
     const controller = new AbortController();
-    void api<Partial<Record<ProfileName, string>>>('/api/profiles', 'GET', undefined, controller.signal)
-      .then(profiles => {
-        if (controller.signal.aborted) return;
-        setText(profiles[name] ?? '');
-        setSavedText(profiles[name] ?? '');
-        setLoaded(true);
-        setError('');
-      })
-      .catch(err => { if (!controller.signal.aborted) setError(errorMessage(err)); })
+    const textRequest = heartbeat
+      ? optionalApi<{ text: string }>('/api/heartbeat', 'GET', undefined, controller.signal).then(result => result.text)
+      : api<Partial<Record<ProfileName, string>>>('/api/profiles', 'GET', undefined, controller.signal).then(profiles => profiles[name]);
+    void textRequest.then(value => {
+      if (controller.signal.aborted) return;
+      setText(value ?? '');
+      setSavedText(value ?? '');
+      setLoaded(true);
+      setError('');
+    })
+      .catch(err => { if (!controller.signal.aborted) setError(profileError(name, err)); })
       .finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
-  }, [name]);
+  }, [name, heartbeat]);
 
   const dirty = text !== savedText;
 
@@ -51,13 +59,14 @@ export function ProfileView({
     setError('');
     setStatus('');
     try {
-      await api('/api/profiles/' + name, 'PUT', { text }, signal);
+      if (heartbeat) await optionalApi('/api/heartbeat', 'PUT', { text }, signal);
+      else await api('/api/profiles/' + name, 'PUT', { text }, signal);
       if (signal.aborted) return;
       setSavedText(text);
       onDirty(false);
-      setStatus('已保存到本地画像，下一轮对话自动生效');
+      setStatus(heartbeat ? '已保存，下次心跳巡检生效' : '已保存到本地画像，下一轮对话自动生效');
     } catch (err) {
-      if (!signal.aborted) setError(errorMessage(err));
+      if (!signal.aborted) setError(profileError(name, err));
     } finally {
       if (!signal.aborted) setSaving(false);
     }
