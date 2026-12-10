@@ -98,7 +98,10 @@ type Report = {
   month: string;
   day: { spent: number; frozen: number; cap?: number };
   monthly: Report['day'];
-  models: { provider: string; model: string; usd: number; requests: number }[];
+  models: {
+    provider: string; model: string; usd: number; requests: number;
+    inputTokens?: number; outputTokens?: number; cachedTokens?: number;
+  }[];
 };
 
 const field = (form: FormData, name: string) => String(form.get(name) ?? '');
@@ -593,6 +596,10 @@ export function TracePanel({ api, initialTurn }: { api: Api; initialTurn?: strin
   const [detailError, setDetailError] = useState('');
 
   useEffect(() => {
+    if (initialTurn) setSelection(initialTurn);
+  }, [initialTurn]);
+
+  useEffect(() => {
     const controller = new AbortController();
     const { signal } = controller;
     void Promise.all([
@@ -626,6 +633,8 @@ export function TracePanel({ api, initialTurn }: { api: Api; initialTurn?: strin
   const filtered = traces.filter(trace =>
     [trace.session, trace.privacy, trace.slot, trace.session === 'main' ? '主会话' : '']
       .some(value => value.toLowerCase().includes(term)));
+  const modelUsage = budget?.models.some(model =>
+    model.inputTokens !== undefined || model.outputTokens !== undefined || model.cachedTokens !== undefined);
 
   return (
     <div className="page-scroll">
@@ -667,6 +676,7 @@ export function TracePanel({ api, initialTurn }: { api: Api; initialTurn?: strin
                       <th scope="col">提供方 / 模型</th>
                       <th scope="col">请求数</th>
                       <th scope="col">费用</th>
+                      {modelUsage && <th scope="col">Token 用量</th>}
                     </tr>
                   </thead>
                   <tbody>
@@ -678,6 +688,14 @@ export function TracePanel({ api, initialTurn }: { api: Api; initialTurn?: strin
                         </td>
                         <td>{model.requests}</td>
                         <td>{money(model.usd)}</td>
+                        {modelUsage && <td>
+                          {model.inputTokens !== undefined && <small>输入 {model.inputTokens.toLocaleString()}</small>}
+                          {model.outputTokens !== undefined && <small>输出 {model.outputTokens.toLocaleString()}</small>}
+                          {model.cachedTokens !== undefined && <small>
+                            缓存命中 {model.cachedTokens.toLocaleString()}
+                            {!!model.inputTokens && ` (${(100 * model.cachedTokens / model.inputTokens).toFixed(1)}%)`}
+                          </small>}
+                        </td>}
                       </tr>
                     ))}
                   </tbody>

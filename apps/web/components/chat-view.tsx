@@ -65,14 +65,27 @@ const examples: { title: string; desc: string; icon: IconName; text: string }[] 
   },
 ];
 
-type TurnView = { start: Extract<Event, { type: 'start' }>; records: Event[]; status?: string };
+type TurnMeta = {
+  slot?: string;
+  provider?: string;
+  model?: string;
+  totalUsd?: number;
+  durationMs?: number;
+  contextTokens?: number;
+  maxContextTokens?: number;
+};
+type Done = Extract<Event, { type: 'done' }> & { meta?: TurnMeta };
+type TurnView = { start: Extract<Event, { type: 'start' }>; records: Event[]; status?: Done['status']; meta?: TurnMeta };
 
 function groupTurns(events: Event[], previous: Map<string, TurnView>) {
   const turns = new Map<string, TurnView>();
   for (const event of events) {
     if (event.type === 'start') turns.set(event.turn, { start: event, records: [] });
     const turn = turns.get(event.turn);
-    if (event.type === 'done' && turn) turn.status = event.status;
+    if (event.type === 'done' && turn) {
+      turn.status = event.status;
+      turn.meta = (event as Done).meta;
+    }
     if (turn && event.type !== 'start') turn.records.push(event);
   }
   for (const [id, turn] of turns) {
@@ -249,14 +262,15 @@ type TurnProps = {
   isLast: boolean;
   busy: boolean;
   connected: boolean;
-  mutations: Record<string, Mutation>;
-  tickets: Record<string, Ticket>;
+  mutations: ReadonlyMap<string, Mutation>;
+  tickets: ReadonlyMap<string, Ticket>;
   unattached: Mutation[];
   onUndo: (mutation: Mutation) => Promise<void>;
   onReviewTicket: (id: string) => void;
   onResolveItem: (id: string, status: 'DONE' | 'FAILED') => void;
   onRetry: (turn: string) => void;
   onResubmit: (text: string, localOnly: boolean) => void;
+  onTrace?: (turn: string) => void;
 };
 
 const eventTime = (event: Event) => (event as Event & { at?: string }).at;
@@ -271,8 +285,9 @@ function MessageTime({ at }: { at?: string }) {
 }
 
 const TurnItem = memo(function TurnItem({
-  turn, highlighted, isLast, busy, connected, mutations, tickets, unattached, onUndo, onReviewTicket, onResolveItem, onRetry, onResubmit,
+  turn, highlighted, isLast, busy, connected, mutations, tickets, unattached, onUndo, onReviewTicket, onResolveItem, onRetry, onResubmit, onTrace,
 }: TurnProps) {
+  const [edit, setEdit] = useState<string>();
   const output: ReactNode[] = [];
   let buffer = '';
   let bufferIndex = 0;
@@ -327,13 +342,13 @@ const TurnItem = memo(function TurnItem({
     }
     if (record.type === 'mutation') {
       flush();
-      const mutation = mutations[record.mutation.id] ?? record.mutation;
+      const mutation = mutations.get(record.mutation.id) ?? record.mutation;
       output.push(<DiffCard key={mutation.id} mutation={mutation} undo={() => onUndo(mutation)} />);
     }
     if (record.type === 'approval' && !emitted.has(record.ticket.id)) {
       flush();
       emitted.add(record.ticket.id);
-      const ticket = tickets[record.ticket.id] ?? record.ticket;
+      const ticket = tickets.get(record.ticket.id) ?? record.ticket;
       output.push(
         <TicketCard
           ticket={ticket}
@@ -371,11 +386,38 @@ const TurnItem = memo(function TurnItem({
   const response = turn.records.find(record => record.type === 'delta' && eventTime(record));
   const datedRecord = response ?? turn.records.find(record => record.type !== 'steer' && eventTime(record));
   const assistantAt = datedRecord ? eventTime(datedRecord) : eventTime(turn.start);
-  const resubmit = () => onResubmit(turn.start.text, turn.records.some(record => record.type === 'privacy' && record.privacy === 'STRICT_LOCAL'));
+  const resubmit = (text: string) => onResubmit(text, turn.records.some(record => record.type === 'privacy' && record.privacy === 'STRICT_LOCAL'));
+  const disabled = busy || !connected;
+  const { meta } = turn;
+  const metadata = meta && [
+    meta.model,
+    meta.durationMs !== undefined && (meta.durationMs < 1000 ? `${meta.durationMs} ms` : `${(meta.durationMs / 1000).toFixed(1)} s`),
+    meta.totalUsd !== undefined && `$${meta.totalUsd.toFixed(4)}`,
+  ].filter(Boolean).join(' · ');
+  const metadataTitle = [meta?.provider, meta?.slot].filter(Boolean).join(' · ');
   return (
     <article className="turn" id={'turn-' + turn.start.turn} data-highlighted={highlighted} key={turn.start.turn}>
       <div className="user-row">
+        <div className="user-actions">
+          <CopyButton text={turn.start.text} className="btn-sm ghost" />
+          <button type="button" className="btn-sm ghost" onClick={() => setEdit(turn.start.text)} disabled={edit !== undefined}>
+            编辑重发
+          </button>
+        </div>
         <p className="bubble"><span>{turn.start.text}</span><MessageTime at={eventTime(turn.start)} /></p>
+        {edit !== undefined && <form className="resend-form" onSubmit={event => {
+          event.preventDefault();
+          if (disabled || !edit.trim()) return;
+          resubmit(edit.trim());
+          setEdit(undefined);
+        }}>
+          <textarea autoFocus aria-label="编辑消息" value={edit} rows={3}
+            maxLength={composerLimit} onChange={event => setEdit(event.target.value)} />
+          <div className="user-edit-actions">
+            <button type="button" className="btn-sm ghost" onClick={() => setEdit(undefined)}>取消</button>
+            <button type="submit" className="btn-sm primary" disabled={disabled || !edit.trim()}>重发消息</button>
+          </div>
+        </form>}
       </div>
       <div className="assistant">
         <div className="assistant-header">
@@ -384,15 +426,19 @@ const TurnItem = memo(function TurnItem({
           </span>
           <span className="assistant-name">PepsiDot</span>
           <MessageTime at={assistantAt} />
+          {metadata && (onTrace
+            ? <button type="button" className="pill neutral turn-meta" title={metadataTitle}
+                onClick={() => onTrace(turn.start.turn)}>{metadata}</button>
+            : <span className="pill neutral turn-meta" title={metadataTitle}>{metadata}</span>)}
           {(assistantText || turn.status === 'finished' || turn.status === 'cancelled') && <div className="reply-actions">
             {assistantText && <CopyButton text={assistantText} label="复制回复" className="reply-copy" />}
             {(turn.status === 'finished' || turn.status === 'cancelled') && <button type="button" className="btn-sm ghost"
-              disabled={busy || !connected} onClick={resubmit}>重新生成</button>}
+              disabled={disabled} onClick={() => resubmit(turn.start.text)}>重新生成</button>}
           </div>}
         </div>
         {output}
-        {Object.values(tickets)
-          .filter(ticket => ticket.turn === turn.start.turn && !emitted.has(ticket.id))
+        {[...tickets.values()]
+          .filter(ticket => !emitted.has(ticket.id))
           .map(ticket => (
             <TicketCard
               ticket={ticket}
@@ -422,7 +468,7 @@ const TurnItem = memo(function TurnItem({
         )}
         {turn.status === 'failed' && <div className="turn-banner red">
           <Icon name="alert" /><span>回复失败</span>
-          <button type="button" className="btn-sm" disabled={busy || !connected} onClick={resubmit}>重试</button>
+          <button type="button" className="btn-sm" disabled={disabled} onClick={() => resubmit(turn.start.text)}>重试</button>
         </div>}
         {isLast &&
           unattached.map(change => (
@@ -447,6 +493,24 @@ function matchesTurn(turn: TurnView, query: string) {
 }
 
 const noMutations: Mutation[] = [];
+const noChanges: ReadonlyMap<string, never> = new Map<string, never>();
+
+function groupByTurn<T extends { id: string }>(
+  entries: Iterable<readonly [string, T]>,
+  previous: Map<string, Map<string, T>>,
+) {
+  const grouped = new Map<string, Map<string, T>>();
+  for (const [turn, entry] of entries) {
+    let slice = grouped.get(turn);
+    if (!slice) grouped.set(turn, slice = new Map());
+    slice.set(entry.id, entry);
+  }
+  for (const [turn, slice] of grouped) {
+    const old = previous.get(turn);
+    if (old?.size === slice.size && [...slice].every(([id, entry]) => old.get(id) === entry)) grouped.set(turn, old);
+  }
+  return grouped;
+}
 
 export function ChatView({
   events,
@@ -454,6 +518,8 @@ export function ChatView({
   onEarlier,
   onRetry,
   onResubmit,
+  onTrace,
+  onClearHighlight,
   mutations,
   tickets,
   privacy,
@@ -481,6 +547,8 @@ export function ChatView({
   onEarlier?: () => Promise<unknown>;
   onRetry: (turn: string) => void;
   onResubmit: (text: string, localOnly: boolean) => void;
+  onTrace?: (turn: string) => void;
+  onClearHighlight?: () => void;
   mutations: Record<string, Mutation>;
   tickets: Record<string, Ticket>;
   privacy: Privacy;
@@ -511,6 +579,9 @@ export function ChatView({
   const [loadingEarlier, setLoadingEarlier] = useState(false);
   const anchor = useRef<{ events: Event[]; turn: HTMLElement; offset: number } | undefined>(undefined);
   const previous = useRef(new Map<string, TurnView>());
+  const previousMutations = useRef(new Map<string, Map<string, Mutation>>());
+  const previousTickets = useRef(new Map<string, Map<string, Ticket>>());
+  const previousUnattached = useRef(noMutations);
   const source = useMemo(() => {
     if (!searchPage) return events;
     const localTurns = new Set(events.map(event => event.turn));
@@ -520,6 +591,7 @@ export function ChatView({
   useLayoutEffect(() => { previous.current = grouped; }, [grouped]);
   const turns = [...grouped.values()];
   const last = turns.at(-1);
+  const context = turns.findLast(turn => turn.meta?.contextTokens != null && !!turn.meta.maxContextTokens)?.meta;
   const query = filter.trim().toLowerCase();
   const filteredTurns = query ? turns.filter(turn => matchesTurn(turn, query)) : turns;
   const visibleMutations = useMemo(() => searchPage
@@ -528,12 +600,28 @@ export function ChatView({
   const visibleTickets = useMemo(() => searchPage
     ? { ...Object.fromEntries(searchPage.tickets.map(ticket => [ticket.id, ticket])), ...tickets }
     : tickets, [searchPage, tickets]);
-  const unattached = useMemo(() => {
-    if (!Object.keys(visibleMutations).length) return noMutations;
-    const attached = new Set(source.flatMap(event => event.type === 'mutation' ? [event.mutation.id] : []));
+  const { mutationsByTurn, unattached } = useMemo(() => {
+    const attached = new Set<string>();
+    const entries = source.flatMap(event => {
+      if (event.type !== 'mutation') return [];
+      attached.add(event.mutation.id);
+      return [[event.turn, visibleMutations[event.mutation.id] ?? event.mutation] as const];
+    });
     const extras = Object.values(visibleMutations).filter(change => !attached.has(change.id));
-    return extras.length ? extras : noMutations;
+    const old = previousUnattached.current;
+    return {
+      mutationsByTurn: groupByTurn(entries, previousMutations.current),
+      unattached: extras.length === old.length && extras.every((change, index) => change === old[index]) ? old : extras,
+    };
   }, [source, visibleMutations]);
+  const ticketsByTurn = useMemo(() => groupByTurn(
+    Object.values(visibleTickets).map(ticket => [ticket.turn, ticket] as const), previousTickets.current,
+  ), [visibleTickets]);
+  useLayoutEffect(() => {
+    previousMutations.current = mutationsByTurn;
+    previousTickets.current = ticketsByTurn;
+    previousUnattached.current = unattached;
+  }, [mutationsByTurn, ticketsByTurn, unattached]);
 
   useLayoutEffect(() => {
     const node = content.current;
@@ -645,14 +733,15 @@ export function ChatView({
               isLast={turn === last}
               busy={busy}
               connected={connected}
-              mutations={visibleMutations}
-              tickets={visibleTickets}
+              mutations={mutationsByTurn.get(turn.start.turn) ?? noChanges}
+              tickets={ticketsByTurn.get(turn.start.turn) ?? noChanges}
               unattached={turn === last ? unattached : noMutations}
               onUndo={onUndo}
               onReviewTicket={onReviewTicket}
               onResolveItem={onResolveItem}
               onRetry={onRetry}
               onResubmit={onResubmit}
+              onTrace={onTrace}
             />)}
             {searchStatus && <p className="muted" role="status">{searchStatus}</p>}
             {query && filteredTurns.length === 0 && <p className="panel-empty">没有匹配「{filter}」的对话轮次</p>}
@@ -662,6 +751,7 @@ export function ChatView({
       {away && <button type="button" className="back-to-bottom" onClick={() => {
         follow.current = true;
         setAway(false);
+        onClearHighlight?.();
         if (content.current) content.current.scrollTop = content.current.scrollHeight;
       }}>回到底部</button>}
 
@@ -689,8 +779,7 @@ export function ChatView({
               maxLength={composerLimit}
               rows={2}
               onKeyDown={event => {
-                workspace.handleKey(event);
-                if (event.defaultPrevented) return;
+                if (workspace.handleKey(event) || event.defaultPrevented || workspace.composing) return;
                 if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
                   event.preventDefault();
                   event.currentTarget.form?.requestSubmit();
@@ -716,6 +805,9 @@ export function ChatView({
                       : '仅本地推理'}
                 </label>
                 <span className="composer-hint">Enter 发送 · Shift+Enter 换行</span>
+                {context && <span className="pill neutral context-usage" aria-label="上下文窗口用量">
+                  上下文 {context.contextTokens} / {context.maxContextTokens}
+                </span>}
               </div>
               <div className="send-actions">
                 {busy && (

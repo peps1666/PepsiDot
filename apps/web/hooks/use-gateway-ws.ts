@@ -14,7 +14,10 @@ export type HistoryPage = {
 };
 type Snapshot = HistoryPage & { type: 'snapshot' };
 type SystemNotification = { type: 'notification'; source: 'system'; urgency: 'normal' | 'urgent'; text: string; turn: string | null };
-type GatewayMessage = Event | Snapshot | MailNotification | SystemNotification;
+export type SyncMessage = { type: 'sync'; topic: string; session?: string; action?: string };
+export type GatewayMessage = Event | Snapshot | MailNotification | SystemNotification | SyncMessage;
+type Delta = Event & { type: 'delta'; text: string };
+type GatewayWsOptions = { batchDeltas?: boolean; onSync?: (message: SyncMessage) => void };
 
 export function mergeSnapshot(previous: Event[], snapshot: Event[]) {
   const incoming = new Map<string, Event[]>();
@@ -35,9 +38,17 @@ export function mergeSnapshot(previous: Event[], snapshot: Event[]) {
   return merged;
 }
 
-export function useGatewayWs(session: string, receive: (message: GatewayMessage, firstSnapshot: boolean) => void) {
+export function useGatewayWs(
+  session: string,
+  receive: (message: Exclude<GatewayMessage, SyncMessage>, firstSnapshot: boolean) => void,
+  { batchDeltas = true, onSync }: GatewayWsOptions = {},
+) {
   const receiver = useRef(receive);
-  useLayoutEffect(() => { receiver.current = receive; });
+  const syncReceiver = useRef(onSync);
+  useLayoutEffect(() => {
+    receiver.current = receive;
+    syncReceiver.current = onSync;
+  });
   const [readySession, setReadySession] = useState<string>();
   useEffect(() => {
     let stopped = false;
@@ -45,6 +56,17 @@ export function useGatewayWs(session: string, receive: (message: GatewayMessage,
     let attempt = 0;
     let socket: WebSocket | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let delta: Delta | undefined;
+    let frame: number | undefined;
+    const loopback = ['127.0.0.1', 'localhost', '[::1]'].includes(location.hostname);
+
+    const flush = () => {
+      if (frame !== undefined) cancelAnimationFrame(frame);
+      frame = undefined;
+      const message = delta;
+      delta = undefined;
+      if (message) receiver.current(message, false);
+    };
 
     const retry = () => {
       if (stopped) return;
@@ -55,7 +77,7 @@ export function useGatewayWs(session: string, receive: (message: GatewayMessage,
 
     function connect() {
       clearTimeout(timer);
-      if (stopped || socket || !navigator.onLine) return;
+      if (stopped || socket || (!loopback && !navigator.onLine)) return;
       const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
       const url = `${scheme}//${location.host}/ws?${new URLSearchParams({ session })}`;
       let connection: WebSocket;
@@ -67,18 +89,30 @@ export function useGatewayWs(session: string, receive: (message: GatewayMessage,
         let message: GatewayMessage;
         try { message = JSON.parse(data); } catch { return; }
         if (typeof message?.type !== 'string') return;
+        if (message.type === 'delta' && hydrated && batchDeltas) {
+          if (delta?.turn !== message.turn) flush();
+          delta = delta
+            ? { ...delta, at: delta.at ?? message.at, text: delta.text + message.text }
+            : { ...message, type: 'delta' };
+          frame ??= requestAnimationFrame(flush);
+          return;
+        }
+        flush();
         if (message.type === 'snapshot') {
           if (!Array.isArray(message.events) || !Array.isArray(message.tickets) || !Array.isArray(message.mutations)) return;
           receiver.current(message, !hydrated);
           hydrated = true;
           attempt = 0;
           setReadySession(session);
+        } else if (message.type === 'sync') {
+          if (hydrated) syncReceiver.current?.(message);
         } else if (hydrated) {
           receiver.current(message, false);
         }
       };
       connection.onclose = () => {
         if (socket !== connection) return;
+        flush();
         socket = undefined;
         retry();
       };
@@ -91,6 +125,7 @@ export function useGatewayWs(session: string, receive: (message: GatewayMessage,
     return () => {
       stopped = true;
       clearTimeout(timer);
+      if (frame !== undefined) cancelAnimationFrame(frame);
       if (socket) {
         socket.onmessage = null;
         socket.onclose = null;
@@ -99,6 +134,6 @@ export function useGatewayWs(session: string, receive: (message: GatewayMessage,
       window.removeEventListener('online', connect);
       document.removeEventListener('visibilitychange', wake);
     };
-  }, [session]);
+  }, [session, batchDeltas]);
   return readySession === session;
 }
