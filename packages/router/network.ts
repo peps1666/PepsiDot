@@ -21,9 +21,8 @@ export function compatibleConnection(backend: Extract<Config['local_llm'], { pro
     headers: { authorization: `Bearer ${apiKey}` } };
 }
 
-async function fetchLocal(url: URL, request: Request): Promise<Response> {
+function fetchLocal(url: URL, request: Request, payload?: Uint8Array<ArrayBuffer>): Promise<Response> {
   const send = url.protocol === 'https:' ? httpsRequest : httpRequest;
-  const payload = request.body ? Buffer.from(await request.arrayBuffer()) : undefined;
   const headers = Object.fromEntries(request.headers);
   if (payload) headers['content-length'] = String(payload.length);
   return new Promise((resolve, reject) => {
@@ -70,19 +69,19 @@ export class OutboundNetworkAuditor {
         this.store.audit(scope.turn, kind, url.host, scope.privacy, 0, true);
         throw new Error(scope.privacy === 'STRICT_LOCAL' ? 'STRICT_LOCAL 已拦截出站请求' : '本地模型请求偏离配置端点');
       }
+      const body = request.body ? new Uint8Array(await request.arrayBuffer()) : undefined;
       const bytes = loopback || approvedLocal ? 0 :
         Buffer.byteLength(request.method + url.pathname + url.search) +
         [...request.headers].reduce((size, pair) => size + Buffer.byteLength(pair.join(': ')) + 2, 0) +
-        (request.body ? (await request.clone().arrayBuffer()).byteLength : 0);
+        (body?.byteLength ?? 0);
       this.store.audit(scope.turn, kind, url.host, scope.privacy, bytes, false);
-      if (!this.transport && approvedLocal) return fetchLocal(url, request);
+      if (!this.transport && approvedLocal) return fetchLocal(url, request, body);
       return (this.transport ?? fetch)(url, {
         method: request.method,
         headers: request.headers,
-        body: request.body,
+        body,
         signal: request.signal,
         redirect: 'error',
-        ...(request.body && { duplex: 'half' }),
       });
     };
   }

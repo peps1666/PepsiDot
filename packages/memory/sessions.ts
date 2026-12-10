@@ -21,15 +21,16 @@ export class Sessions {
   }
 
   list(kind: 'user' | 'system' | 'all', q: string, archived: boolean) {
-    return this.db.prepare<[number,string,string,string,string,string], Omit<SessionSummary,'draft_text'>>(`
+    const filter = q ? `AND (
+      instr(lower(title),lower(?))>0 OR instr(lower(last_message_preview),lower(?))>0 OR EXISTS (
+        SELECT 1 FROM turns t JOIN transcript tr ON tr.turn=t.id WHERE t.session=s.id AND tr.kind='message'
+        AND instr(lower(json_extract(tr.body,'$.text')),lower(?))>0
+      )
+    )` : '';
+    return this.db.prepare<(number|string)[], Omit<SessionSummary,'draft_text'>>(`
       SELECT id,title,kind,privacy_mode,pinned,archived,last_message_preview,turn_count,created_at,updated_at FROM sessions s
-      WHERE archived=? AND (?='all' OR kind=?) AND (
-        instr(lower(title),lower(?))>0 OR instr(lower(last_message_preview),lower(?))>0 OR EXISTS (
-          SELECT 1 FROM turns t JOIN transcript tr ON tr.turn=t.id WHERE t.session=s.id AND tr.kind='message'
-          AND instr(lower(json_extract(tr.body,'$.text')),lower(?))>0
-        )
-      ) ORDER BY pinned DESC,updated_at DESC,id
-    `).all(Number(archived),kind,kind,q,q,q);
+      WHERE archived=? AND (?='all' OR kind=?) ${filter} ORDER BY pinned DESC,updated_at DESC,id
+    `).all(Number(archived),kind,kind,...(q ? [q,q,q] : []));
   }
 
   patch(id: string, patch: SessionPatch) {
@@ -72,6 +73,9 @@ export class Sessions {
 
   purge(id: string) {
     this.db.transaction(() => {
+      if (this.db.prepare("SELECT 1 FROM turns WHERE session=? AND status='running'").get(id)) {
+        throw new Error('会话仍有运行中的回合，无法清除');
+      }
       const turns = 'SELECT id FROM turns WHERE session=?';
       this.db.prepare(`DELETE FROM approval_items WHERE ticket IN (SELECT id FROM approval_tickets WHERE turn IN (${turns}))`).run(id);
       for (const [table, field] of [['approval_tickets','turn'],['workspace_mutations','turn'],['transcript','turn'],['turn_traces','turn_id']]) {
@@ -83,7 +87,7 @@ export class Sessions {
       this.db.prepare('UPDATE mail_events SET linked_session=NULL WHERE linked_session=?').run(id);
       this.db.prepare('DELETE FROM turns WHERE session=?').run(id);
       this.db.prepare('DELETE FROM sessions WHERE id=?').run(id);
-    })();
+    }).immediate();
   }
 
   page(session: string, before: number, limit: number) {

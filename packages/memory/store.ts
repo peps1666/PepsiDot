@@ -21,8 +21,7 @@ export class Store {
     this.db.pragma('busy_timeout = 5000');
     const version = this.db.pragma('user_version', { simple: true });
     this.sessions = new Sessions(this.db);
-    if (version === 5) return;
-    if (![0, 1, 2, 3, 4].includes(Number(version))) {
+    if (![0, 1, 2, 3, 4, 5].includes(Number(version))) {
       this.db.close();
       throw new Error('数据格式版本超出当前网关支持范围');
     }
@@ -61,7 +60,23 @@ export class Store {
       if (Number(version) < 2) migrateV2(this.db);
       if (Number(version) < 3) migrateV3(this.db);
       if (Number(version) < 4) migrateV4(this.db);
-      migrateV5(this.db);
+      if (Number(version) < 5) migrateV5(this.db);
+      this.db.exec(`
+        CREATE INDEX IF NOT EXISTS turn_traces_created_at ON turn_traces(created_at);
+        CREATE INDEX IF NOT EXISTS usage_ledger_turn_id ON usage_ledger(turn_id);
+        CREATE INDEX IF NOT EXISTS approval_tickets_turn ON approval_tickets(turn);
+        CREATE INDEX IF NOT EXISTS memories_status_updated_at ON memories(status, updated_at);
+      `);
+      // Minimal v1 databases can have an incomplete approval schema or no mutations table.
+      if (this.db.prepare("SELECT 1 FROM pragma_table_info('approval_items') WHERE name='status'").get()) {
+        this.db.exec('CREATE INDEX IF NOT EXISTS approval_items_ticket_status ON approval_items(ticket, status)');
+      }
+      if (this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspace_mutations'").get()) {
+        this.db.exec(`
+          CREATE INDEX IF NOT EXISTS workspace_mutations_turn ON workspace_mutations(turn);
+          CREATE INDEX IF NOT EXISTS workspace_mutations_status ON workspace_mutations(status);
+        `);
+      }
     } catch (error) {
       this.db.close();
       throw error;
@@ -69,15 +84,7 @@ export class Store {
   }
 
   transaction<T>(run: () => T): T {
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      const result = run();
-      this.db.exec('COMMIT');
-      return result;
-    } catch (error) {
-      this.db.exec('ROLLBACK');
-      throw error;
-    }
+    return this.db.transaction(run).immediate();
   }
 
   recover() {

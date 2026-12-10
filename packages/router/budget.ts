@@ -71,15 +71,23 @@ export class BudgetLedger {
   }
 
   private hold(request: Request) {
-    const report = this.report();
-    const periods = [report.day, report.monthly];
+    return this.store.transaction(() => this.reserveInTransaction(request));
+  }
+
+  private reserveInTransaction(request: Request) {
+    const { date, month } = this.periods();
+    const periods = [
+      ['day', date, this.config.daily_hard_cap_usd],
+      ['month', month, this.config.monthly_hard_cap_usd],
+    ] as const;
     const local = isLocalModel(request.provider);
-    if (!local && !request.price && periods.some(period => period.cap !== undefined)) throw new BudgetError('云模型未配置单价');
+    if (!local && !request.price && periods.some(([, , cap]) => cap !== undefined)) throw new BudgetError('云模型未配置单价');
     const estimated = !local && request.price ? roundedUp((
       Math.ceil(request.estimatedInput * 1.25) * Math.max(request.price.input_per_1m, request.price.cached_input_per_1m ?? 0) +
       request.maxOutput * request.price.output_per_1m) / 1_000_000) : 0;
-    if (!local) for (const { spent, frozen, cap } of periods) {
+    if (!local) for (const [period, key, cap] of periods) {
       if (cap === undefined) continue;
+      const { spent, frozen } = this.totals(period, key);
       if (units(spent + frozen) + units(estimated) > units(cap)) throw new BudgetError('已达预算硬上限');
       if (request.priority >= 'P2' && (units(spent) >= units(cap * this.config.soft_warn_ratio) ||
         units(spent + frozen + estimated) > units(cap * (1 - this.config.interactive_reserve_ratio)))) {
@@ -92,14 +100,15 @@ export class BudgetLedger {
     const id = randomUUID();
     this.store.db.prepare(`INSERT INTO usage_ledger(id,turn_id,slot,priority,provider,model,estimated_max_usd,
       status,billing_date,billing_month,created_at) VALUES (?,?,?,?,?,?,?,'reserved',?,?,?)`)
-      .run(id, request.turn ?? null, request.slot, request.priority, request.provider, request.model, estimated, report.date, report.month, this.now());
-    return { id, local, estimated, date: report.date, month: report.month };
+      .run(id, request.turn ?? null, request.slot, request.priority, request.provider, request.model, estimated, date, month, this.now());
+    return { id, local, estimated, date, month };
   }
 
   settle(hold: ReturnType<BudgetLedger['hold']>, price: Price | undefined, usage?: Usage) {
     const usd = hold.local ? 0 : usage && price ? actualCost(price, usage) : hold.estimated;
-    this.store.db.prepare(`UPDATE usage_ledger SET status='settled',input_tokens=?,output_tokens=?,cached_tokens=?,actual_usd=?
+    const { changes } = this.store.db.prepare(`UPDATE usage_ledger SET status='settled',input_tokens=?,output_tokens=?,cached_tokens=?,actual_usd=?
       WHERE id=? AND status='reserved'`).run(usage?.input ?? 0, usage?.output ?? 0, usage?.cached ?? 0, usd, hold.id);
+    if (changes !== 1) return 0;
     for (const [period, key, cap] of [
       ['day',hold.date,this.config.daily_hard_cap_usd], ['month',hold.month,this.config.monthly_hard_cap_usd],
     ] as const) {

@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto';
+import { setImmediate } from 'node:timers/promises';
 import { load } from 'sqlite-vec';
 import { z } from 'zod';
 import type { MemoryDraft, MemoryRecord, Privacy } from '../shared/protocol.js';
 import type { Scope } from '../router/network.js';
+import { higherPrivacy } from '../router/pii.js';
 import type { Store } from './store.js';
 
 export const memoryDraft = z.object({
@@ -58,10 +60,13 @@ export class Memories {
 
   async vector(scope: Scope, texts: string[], signal: AbortSignal, purpose: 'document' | 'query' = 'document') {
     if (!this.embed || !this.model) return;
+    signal.throwIfAborted();
     try {
       const values = await this.embed(scope, texts, signal, purpose);
-      if (values.length !== texts.length || !values[0]?.length || values[0].length > 8192 ||
-        values.some(row => row.length !== values[0].length || row.some(value => !Number.isFinite(value)))) return;
+      signal.throwIfAborted();
+      if (!Array.isArray(values) || values.length !== texts.length || !values[0]?.length || values[0].length > 8192 ||
+        values.some(row => !Array.isArray(row) || row.length !== values[0].length ||
+          row.some(value => !Number.isFinite(value)))) return;
       const dim = values[0].length;
       const model = this.getMeta('embedding_model');
       if (model !== this.model || this.getMeta('embedding_dim') !== String(dim)) {
@@ -95,35 +100,32 @@ export class Memories {
   async rebuild(signal: AbortSignal) {
     if (!this.embed || !this.model) return;
     const db = this.store.db;
-    if (!this.embeddingChecked) {
-      const first = db.prepare<[], MemoryRecord>(
-        `SELECT ${columns} FROM memories WHERE status = 'active' LIMIT 1`,
-      ).get();
-      if (!first) return;
-      const scope = { privacy: first.privacy_level === 'STRICT_LOCAL' ? 'STRICT_LOCAL' : 'PUBLIC' } as const;
-      if (!await this.vector(scope, [first.content], signal)) return;
-    }
-    const existing = this.getMeta('embedding_model') === this.model;
-    const missing = existing ? 'AND id NOT IN (SELECT memory_id FROM memories_vec)' : '';
-    const batch = db.prepare<[], MemoryRecord>(
-      `SELECT ${columns} FROM memories WHERE status = 'active' ${missing} LIMIT 32`,
-    ).all();
-    if (!batch.length) return;
-    const scope = { privacy: batch.some(row => row.privacy_level === 'STRICT_LOCAL') ? 'STRICT_LOCAL' : 'PUBLIC' } as const;
-    const values = await this.vector(scope, batch.map(row => row.content), signal);
-    if (!values) return;
-    db.transaction(() => {
-      batch.forEach((row, i) => {
-        const current = this.get(row.id);
-        if (current?.content === row.content && current.status === 'active') this.putVector(row.id, values[i]);
+    let dimension: number | undefined;
+    while (!signal.aborted) {
+      const missing = this.getMeta('embedding_model') === this.model ?
+        'AND id NOT IN (SELECT memory_id FROM memories_vec)' : '';
+      const active = `SELECT ${columns} FROM memories WHERE status = 'active'`;
+      const batch = db.prepare<[], MemoryRecord>(`${active} ${missing} LIMIT 32`).all();
+      if (!batch.length && !this.embeddingChecked) batch.push(...db.prepare<[], MemoryRecord>(`${active} LIMIT 1`).all());
+      if (!batch.length) return;
+      const privacy = batch.reduce<Privacy>((level, row) =>
+        higherPrivacy(level, row.privacy_level === 'STANDARD' ? 'PUBLIC' : row.privacy_level), 'PUBLIC');
+      const values = await this.vector({ privacy }, batch.map(row => row.content), signal);
+      if (!values || (dimension !== undefined && values[0].length !== dimension)) return;
+      dimension = values[0].length;
+      this.store.transaction(() => {
+        batch.forEach((row, i) => {
+          const current = this.get(row.id);
+          if (current?.content === row.content && current.privacy_level === row.privacy_level &&
+            current.status === 'active') this.putVector(row.id, values[i]);
+        });
       });
-    })();
+      await setImmediate();
+    }
   }
 
   async search(query: string, scope: Scope, signal: AbortSignal, upgrade: (privacy: Privacy) => void = () => {}) {
     const lexical = this.lexical(query);
-    if (lexical.some(row => row.privacy_level === 'STRICT_LOCAL')) upgrade('STRICT_LOCAL');
-    else if (lexical.some(row => row.privacy_level === 'SENSITIVE')) upgrade('SENSITIVE');
     if (!this.store.db.prepare("SELECT 1 FROM memories WHERE status = 'active' LIMIT 1").get()) return [];
     const embeddings = await this.vector(scope, [query], signal, 'query');
     const nearest = embeddings ? this.store.db.prepare<[string], { memory_id: string; distance: number }>(
@@ -137,43 +139,45 @@ export class Memories {
     const ranked = [...scores].flatMap(([id, rrf]) => {
       const row = this.get(id);
       if (row?.status !== 'active') return [];
-      const score = 0.65 * rrf + 0.20 * row.importance + 0.15 * Math.exp(-(now - row.updated_at) / (30 * 86_400_000));
+      // Normalize each rank contribution to [0, 1] so secondary signals cannot swamp relevance.
+      const score = 61 * rrf + 0.005 * row.importance +
+        0.003 * Math.exp(-Math.max(0, now - row.updated_at) / (30 * 86_400_000));
       return [{ ...row, score }];
-    }).filter(row => row.score >= 0.08 || row.privacy_level === 'STRICT_LOCAL')
-      .sort((a, b) => b.score - a.score);
-    if (ranked.some(row => row.privacy_level === 'STRICT_LOCAL')) upgrade('STRICT_LOCAL');
-    else if (ranked.some(row => row.privacy_level === 'SENSITIVE')) upgrade('SENSITIVE');
+    }).sort((a, b) => b.score - a.score);
     const top = ranked.slice(0, 8);
-    const hit = this.store.db.prepare('UPDATE memories SET access_count = access_count + 1,last_accessed_at = ? WHERE id = ?');
-    for (const row of top) hit.run(now, row.id);
+    if (top.some(row => row.privacy_level === 'STRICT_LOCAL')) upgrade('STRICT_LOCAL');
+    else if (top.some(row => row.privacy_level === 'SENSITIVE')) upgrade('SENSITIVE');
+    if (top.length) this.store.transaction(() => {
+      const hit = this.store.db.prepare('UPDATE memories SET access_count = access_count + 1,last_accessed_at = ? WHERE id = ?');
+      for (const row of top) hit.run(now, row.id);
+    });
     return top;
   }
 
   save(draft: MemoryDraft, options: { id?: string; turn?: string; replaces?: string; embedding?: number[] } = {}) {
     const db = this.store.db;
-    const duplicate = !options.id && db.prepare<[string, string, string], { id: string }>(
-      "SELECT id FROM memories WHERE content = ? AND kind = ? AND privacy_level = ? AND status = 'active'",
-    ).get(draft.content, draft.kind, draft.privacy_level);
-    if (duplicate) return this.get(duplicate.id)!;
-    const id = options.id ?? randomUUID();
     const now = Date.now();
-    db.transaction(() => {
+    return this.store.transaction(() => {
+      const duplicate = !options.id && db.prepare<[string, string, string, string], { id: string }>(
+        "SELECT id FROM memories WHERE content = ? AND kind = ? AND privacy_level = ? AND status = 'active' ORDER BY id = ?",
+      ).get(draft.content, draft.kind, draft.privacy_level, options.replaces ?? '');
+      const id = options.id ?? (duplicate ? duplicate.id : randomUUID());
       if (options.id && !this.get(id)) throw new Error('记忆不存在');
-      db.prepare(`
+      if (!duplicate) db.prepare(`
         INSERT INTO memories (id,kind,content,tokens_cjk,privacy_level,importance,source_turn_id,created_at,updated_at)
         VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,content=excluded.content,
           tokens_cjk=excluded.tokens_cjk,privacy_level=excluded.privacy_level,importance=excluded.importance,updated_at=excluded.updated_at
       `).run(id, draft.kind, draft.content, tokens(draft.content, true).join(' '), draft.privacy_level, draft.importance,
         options.turn ?? null, now, now);
       if (options.embedding) this.putVector(id, options.embedding);
-      else this.clearVector(id);
+      else if (!duplicate) this.clearVector(id);
       if (options.replaces && options.replaces !== id) {
         db.prepare("UPDATE memories SET status='superseded',superseded_by=?,updated_at=? WHERE id=? AND kind=? AND status='active'")
           .run(id, now, options.replaces, draft.kind);
         if (this.get(options.replaces)?.status === 'superseded') this.clearVector(options.replaces);
       }
-    })();
-    return this.get(id)!;
+      return this.get(id)!;
+    });
   }
 
   private clearVector(id: string) {

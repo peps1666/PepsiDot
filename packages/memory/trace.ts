@@ -1,4 +1,4 @@
-import type { Event, Message, Privacy, Slot } from '../shared/protocol.js';
+import type { Event, Message, Privacy, Slot, ToolCall } from '../shared/protocol.js';
 import type { Scope } from '../router/network.js';
 import type { PiiVault } from '../router/pii.js';
 import type { Store } from './store.js';
@@ -6,6 +6,21 @@ import type { DelegateReport } from '../core/subagents.js';
 
 type Attempt = Parameters<NonNullable<Scope['trace']>>[0];
 const maxObservation = 2000;
+const maxDetail = 4000;
+const maxArrayBytes = 128 * 1024;
+
+function boundedArray(items: readonly unknown[]) {
+  const entries: string[] = [];
+  let bytes = 2;
+  for (let i = items.length - 1; i >= 0; i--) {
+    const json = JSON.stringify(items[i]);
+    const size = Buffer.byteLength(json) + Number(entries.length > 0);
+    if (bytes + size > maxArrayBytes) continue;
+    entries.push(json);
+    bytes += size;
+  }
+  return '[' + entries.reverse().join(',') + ']';
+}
 
 export class TurnTrace {
   private started = Date.now();
@@ -15,14 +30,27 @@ export class TurnTrace {
 
   constructor(private store: Store, private vault: PiiVault, private session: string, private turn: string) {}
 
+  private boundCall(call: ToolCall): ToolCall {
+    const input = JSON.stringify(call.input);
+    return input && input.length > maxDetail ? { ...call, input: input.slice(0, maxDetail - 1) + '…' } : call;
+  }
+
   generation = (attempt: Attempt) => {
-    this.prompts.push({ ...attempt, messages: this.vault.transform(attempt.messages).map((message: Message) =>
-      message.role === 'tool' ? { ...message, text: message.text.slice(0, maxObservation) } : message) });
+    const safe = this.vault.transform(attempt);
+    this.prompts.push({ ...safe, messages: safe.messages.map((message): Message => {
+      if (message.role === 'tool') return { ...message, call: this.boundCall(message.call), text: message.text.slice(0, maxObservation) };
+      if (message.role === 'assistant' && message.calls) return { ...message, calls: message.calls.map(call => this.boundCall(call)) };
+      return message;
+    }) });
   };
 
   event(event: Event) {
     if (event.type === 'tool' || event.type === 'tool_result' || event.type === 'approval' || event.type === 'error' || event.type === 'BROWSER_HANDOFF') {
-      this.steps.push(event.type === 'tool_result' ? { ...event, text: event.text.slice(0, maxObservation) } : event);
+      const safe = this.vault.transform(event);
+      if (safe.type === 'tool_result') this.steps.push({ ...safe, call: this.boundCall(safe.call), text: safe.text.slice(0, maxObservation) });
+      else if (safe.type === 'tool') this.steps.push({ ...safe, call: this.boundCall(safe.call) });
+      else if (safe.type === 'error') this.steps.push({ ...safe, text: safe.text.slice(0, maxDetail) });
+      else this.steps.push(safe);
     }
   }
 
@@ -31,7 +59,9 @@ export class TurnTrace {
     if (attempt) attempt.response = this.vault.mask(text).slice(0, maxObservation);
   }
 
-  delegate(report: DelegateReport) { this.steps.push({ type:'delegate',report }); }
+  delegate(report: DelegateReport) {
+    this.steps.push({ type:'delegate', report: { ...report, text: this.vault.mask(report.text).slice(0, maxDetail) } });
+  }
 
   finish(privacy: Privacy, slot: Slot) {
     const db = this.store.db;
@@ -40,8 +70,8 @@ export class TurnTrace {
         "SELECT coalesce(sum(actual_usd),0) AS usd FROM usage_ledger WHERE turn_id=? AND status='settled'",
       ).get(this.turn)!.usd;
       db.prepare(`INSERT INTO turn_traces VALUES (?,?,?,?,?,?,?,?,?,?)`).run(this.turn,this.session,privacy,
-        this.prompts.at(-1)?.slot ?? slot,JSON.stringify([...this.recalled]),
-        JSON.stringify(this.vault.transform(this.prompts)),JSON.stringify(this.vault.transform(this.steps)),
+        this.prompts.at(-1)?.slot ?? slot,boundedArray([...this.recalled]),
+        boundedArray(this.prompts),boundedArray(this.steps),
         charge,Date.now()-this.started,this.started);
       pruneTraces(this.store);
     })();
