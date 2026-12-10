@@ -77,8 +77,9 @@ test('optional API requests share a worker across an in-flight upload, cancelled
       await route.fulfill({ json: { files: ['stale.txt'] } });
     });
     await page.context().route('**/api/workspace/inbox', route => route.fulfill({ json: { path: 'inbox/fixture.txt' } }));
+    const sessionsLoaded = page.waitForResponse(res => res.url().includes('/api/sessions?kind=user') && res.ok());
     await page.goto(workbench());
-    await connected(page);
+    await Promise.all([connected(page), sessionsLoaded]);
     const messages = composer(page);
     try {
       await messages.fill('@slow');
@@ -241,8 +242,9 @@ test('the command palette tracks the active option and opens a budget with token
       models: [{ provider: 'local', model: 'test-model', requests: 1, usd: 0.05,
         inputTokens: 200, outputTokens: 0, cachedTokens: 50 }],
     } }));
+    const sessionsLoaded = page.waitForResponse(res => res.url().includes('/api/sessions?kind=user') && res.ok());
     await page.goto(workbench());
-    await connected(page);
+    await Promise.all([connected(page), sessionsLoaded]);
     await page.keyboard.press('Control+k');
     const palette = page.getByRole('dialog', { name: '命令面板' });
     const query = palette.getByRole('combobox');

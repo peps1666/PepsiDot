@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { lstatSync } from 'node:fs';
+import { watch, type FSWatcher } from 'node:fs';
+import { lstat, readdir, realpath } from 'node:fs/promises';
 import { isAbsolute, matchesGlob } from 'node:path';
+import { setImmediate as yieldScan } from 'node:timers/promises';
 import { load } from 'sqlite-vec';
 import { z } from 'zod';
 import type { Config } from '../shared/config.js';
@@ -19,6 +21,7 @@ type Indexed = { id: string; rel_path: string; mtime_ms: number; sha256: string;
 type Chunk = { id: string; mount_id: string; rel_path: string; heading: string; content: string; privacy_level: Privacy; };
 const projection = 'c.id,f.mount_id,f.rel_path,c.heading,c.content,c.privacy_level';
 const hash = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
+const fileBatchSize = 24;
 
 export function markdownChunks(source: string) {
   const results: { heading: string; content: string }[] = [];
@@ -48,8 +51,12 @@ export function markdownChunks(source: string) {
 export class Vaults {
   readonly warnings = new Map<string, string>();
   private mounts = new Map<string, Workspace>();
+  private mountKeys = new Map<string, string>();
+  private watchers = new Map<string, FSWatcher>();
   private active?: Promise<void>;
-  private timer?: ReturnType<typeof setInterval>;
+  private timer?: ReturnType<typeof setTimeout>;
+  private debounce?: ReturnType<typeof setTimeout>;
+  private running = false;
   private abort = new AbortController();
   private embeddingModel: string | undefined;
 
@@ -64,34 +71,92 @@ export class Vaults {
   }
 
   start() {
-    void this.refresh();
-    if (!this.config.vaults.length) return;
-    this.timer = setInterval(() => void this.refresh(), 60_000);
-    this.timer.unref();
+    if (this.running || this.abort.signal.aborted) return;
+    this.running = true;
+    void this.poll();
+  }
+
+  private async poll() {
+    await this.refresh();
+    if (this.abort.signal.aborted || !this.config.vaults.length) return;
+    const watched = this.config.vaults.every(mount => this.watchers.has(mount.id));
+    clearTimeout(this.timer);
+    this.timer = setTimeout(() => void this.poll(), watched ? 300_000 : 60_000).unref();
   }
 
   async close() {
-    clearInterval(this.timer);
     this.abort.abort();
+    clearTimeout(this.timer);
+    clearTimeout(this.debounce);
+    for (const id of this.watchers.keys()) this.unwatch(id);
     await this.active;
   }
 
   refresh() {
+    if (this.abort.signal.aborted) return Promise.resolve();
     this.active ??= this.update().catch(() => {}).finally(() => { this.active = undefined; });
     return this.active;
   }
 
-  private files(vault: Workspace, mount: Mount, path = '.') {
-    const files: string[] = [];
-    for (const entry of vault.list(path)) {
-      const rel = path === '.' ? entry.name : path + '/' + entry.name;
-      if (entry.directory) files.push(...this.files(vault, mount, rel));
-      else if (/\.(md|markdown)$/i.test(rel) && mount.include_globs.some(glob => matchesGlob(rel,glob))) files.push(rel);
-    }
-    return files;
+  private unwatch(id: string) {
+    const watcher = this.watchers.get(id);
+    this.watchers.delete(id);
+    watcher?.close();
   }
 
-  private updateFiles(mount: Mount, vault: Workspace) {
+  private watch(id: string, vault: Workspace) {
+    if (!this.running || this.abort.signal.aborted || this.watchers.has(id)) return;
+    try {
+      const watcher = watch(vault.root, { recursive: true, persistent: false }, () => {
+        clearTimeout(this.debounce);
+        this.debounce = setTimeout(async () => {
+          await this.active;
+          await this.refresh();
+        }, 1_500).unref();
+      });
+      this.watchers.set(id, watcher);
+      watcher.on('error', () => {
+        if (this.watchers.get(id) !== watcher) return;
+        this.unwatch(id);
+        clearTimeout(this.timer);
+        if (!this.abort.signal.aborted) this.timer = setTimeout(() => void this.poll(), 60_000).unref();
+      });
+    } catch { /* Poll when recursive watches are unavailable. */ }
+  }
+
+  private async *files(vault: Workspace, mount: Mount) {
+    const pending = [{ path: vault.root, rel: '' }];
+    const globs = mount.include_globs.map(glob => glob.toLowerCase());
+    let visited = 0;
+    while (pending.length) {
+      this.abort.signal.throwIfAborted();
+      const { path, rel } = pending.pop()!;
+      let entries;
+      try {
+        if (await realpath(path) !== path || !(await lstat(path)).isDirectory()) {
+          throw new Error('Vault 目录已变化');
+        }
+        entries = await readdir(path, { withFileTypes: true });
+      } catch (error) {
+        if (!rel || (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        continue;
+      }
+      for (const entry of entries) {
+        if (++visited % fileBatchSize === 0) await yieldScan();
+        this.abort.signal.throwIfAborted();
+        if (!entry.isDirectory() && !entry.isFile()) continue;
+        const child = vault.scanChild(path, entry.name);
+        if (!child) continue;
+        const relative = rel ? rel + '/' + entry.name : entry.name;
+        if (entry.isDirectory()) pending.push({ path: child, rel: relative });
+        else if (/\.(md|markdown)$/i.test(relative) && globs.some(glob => matchesGlob(relative.toLowerCase(), glob))) {
+          yield { path: child, rel: relative };
+        }
+      }
+    }
+  }
+
+  private async updateFiles(mount: Mount, vault: Workspace) {
     const db = this.store.db;
     const prior = db.prepare<[string], Indexed>(`SELECT f.id,rel_path,mtime_ms,sha256,privacy_level,size_bytes,rules_key
       FROM vault_files f LEFT JOIN vault_file_stats s ON s.file_id=f.id WHERE f.mount_id=?`)
@@ -100,14 +165,23 @@ export class Vaults {
     const rules = JSON.stringify([vault.root,mount.privacy,this.config.privacy_rules,this.config.privacy_rules_sensitive]);
     const rulesKey = hash(Buffer.from(rules));
     const stats = db.prepare('INSERT OR REPLACE INTO vault_file_stats VALUES (?, ?, ?)');
-    for (const rel of this.files(vault, mount)) {
+    const updateMtime = db.prepare('UPDATE vault_files SET mtime_ms=? WHERE id=?');
+    const upsertFile = db.prepare(`INSERT INTO vault_files VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+      mtime_ms=excluded.mtime_ms,sha256=excluded.sha256,privacy_level=excluded.privacy_level,indexed_at=excluded.indexed_at`);
+    const insertChunk = db.prepare('INSERT INTO vault_chunks VALUES(?,?,?,?,?,?,?)');
+    const batch: (() => void)[] = [];
+    const flush = () => {
+      this.abort.signal.throwIfAborted();
+      if (batch.length) this.store.transaction(() => { for (const write of batch) write(); });
+      batch.length = 0;
+    };
+    for await (const { rel, path } of this.files(vault, mount)) {
       const row = old.get(rel);
       let bytes: Buffer | null;
       let mtime: number;
       let size: number;
       try {
-        const path = vault.resolve(rel);
-        const before = lstatSync(path);
+        const before = await lstat(path);
         if (!before.isFile() || before.nlink !== 1 || before.size > FILE_LIMIT) continue;
         mtime = before.mtimeMs;
         size = before.size;
@@ -115,10 +189,8 @@ export class Vaults {
           old.delete(rel);
           continue;
         }
-        bytes = vault.readOptional(rel, FILE_LIMIT + 1);
-        const after = lstatSync(path);
-        if (!bytes || bytes.length !== size || bytes.length > FILE_LIMIT || !after.isFile() || after.nlink !== 1 ||
-          after.mtimeMs !== mtime || after.size !== size || after.ino !== before.ino || after.dev !== before.dev) continue;
+        bytes = await vault.readOptional(path, { before, signal: this.abort.signal });
+        if (!bytes) continue;
       } catch { continue; }
       old.delete(rel);
       const floor: Privacy = mount.privacy === 'STANDARD' ? 'PUBLIC' : mount.privacy;
@@ -128,35 +200,48 @@ export class Vaults {
         vault.isPrivate(rel,body) ? 'STRICT_LOCAL' : vault.isSensitive(rel,body) ? 'SENSITIVE' : 'PUBLIC');
       const sha = hash(bytes);
       if (row?.sha256 === sha && row.privacy_level === privacy) {
-        this.store.transaction(() => {
-          if (mtime !== row.mtime_ms) db.prepare('UPDATE vault_files SET mtime_ms=? WHERE id=?').run(mtime,row.id);
+        batch.push(() => {
+          if (mtime !== row.mtime_ms) updateMtime.run(mtime,row.id);
           stats.run(row.id, size, rulesKey);
         });
-        continue;
-      }
-      this.store.transaction(() => {
+      } else {
         const id = row?.id ?? randomUUID();
-        if (row) this.deleteChunks(id);
-        db.prepare(`INSERT INTO vault_files VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
-          mtime_ms=excluded.mtime_ms,sha256=excluded.sha256,privacy_level=excluded.privacy_level,indexed_at=excluded.indexed_at`)
-          .run(id,mount.id,rel,mtime,sha,privacy,Date.now());
-        stats.run(id, size, rulesKey);
-        const insert = db.prepare('INSERT INTO vault_chunks VALUES(?,?,?,?,?,?,?)');
-        markdownChunks(body).forEach(({ heading,content },index) =>
-          insert.run(randomUUID(),id,index,heading,content,tokens(heading+' '+content,true).join(' '),privacy));
-      });
+        const chunks = markdownChunks(body).map(({ heading, content }, index) =>
+          [randomUUID(), id, index, heading, content, tokens(heading + ' ' + content, true).join(' '), privacy] as const);
+        batch.push(() => {
+          if (row) this.deleteChunks(id);
+          upsertFile.run(id,mount.id,rel,mtime,sha,privacy,Date.now());
+          stats.run(id, size, rulesKey);
+          for (const chunk of chunks) insertChunk.run(...chunk);
+        });
+      }
+      if (batch.length === fileBatchSize) flush();
     }
-    if (old.size) this.removeFiles(old.values());
+    flush();
+    if (old.size) await this.removeFiles(old.values());
   }
 
-  private removeFiles(rows: Iterable<{ id: string }>) {
-    this.store.transaction(() => {
-      const remove = this.store.db.prepare('DELETE FROM vault_files WHERE id=?');
-      for (const { id } of rows) {
-        this.deleteChunks(id);
-        remove.run(id);
+  private async removeFiles(rows: Iterable<{ id: string }>) {
+    const remove = this.store.db.prepare('DELETE FROM vault_files WHERE id=?');
+    const batch: string[] = [];
+    const flush = () => {
+      this.abort.signal.throwIfAborted();
+      this.store.transaction(() => {
+        for (const id of batch) {
+          this.deleteChunks(id);
+          remove.run(id);
+        }
+      });
+      batch.length = 0;
+    };
+    for (const { id } of rows) {
+      batch.push(id);
+      if (batch.length === fileBatchSize) {
+        flush();
+        await yieldScan();
       }
-    });
+    }
+    if (batch.length) flush();
   }
 
   private hasVectors() {
@@ -185,19 +270,36 @@ export class Vaults {
     const stale = db.prepare<[string],{ id: string }>(`
       SELECT id FROM vault_files WHERE mount_id NOT IN (SELECT value FROM json_each(?))
     `).all(JSON.stringify(configured));
-    if (stale.length) this.removeFiles(stale);
-    for (const id of this.mounts.keys()) if (!configured.includes(id)) this.mounts.delete(id);
+    for (const id of this.mountKeys.keys()) if (!configured.includes(id)) {
+      this.mounts.delete(id);
+      this.mountKeys.delete(id);
+      this.unwatch(id);
+    }
     for (const id of this.warnings.keys()) if (!configured.includes(id)) this.warnings.delete(id);
+    if (stale.length) await this.removeFiles(stale);
     for (const mount of this.config.vaults) {
       if (this.abort.signal.aborted) return;
       try {
         if (!isAbsolute(mount.path)) throw new Error('Vault 路径需调整');
-        const vault = new Workspace(mount.path,this.config.privacy_rules,this.home,this.config.privacy_rules_sensitive);
-        this.updateFiles(mount,vault);
+        const root = await realpath(mount.path);
+        const cached = this.mounts.get(mount.id);
+        const key = JSON.stringify([mount.path, this.config.privacy_rules, this.config.privacy_rules_sensitive]);
+        const vault = cached?.root === root && this.mountKeys.get(mount.id) === key ? cached :
+          new Workspace(root,this.config.privacy_rules,this.home,this.config.privacy_rules_sensitive);
+        if (vault !== cached) {
+          this.mounts.delete(mount.id);
+          if (cached?.root !== root) this.unwatch(mount.id);
+        }
+        this.watch(mount.id, vault);
+        await this.updateFiles(mount,vault);
         this.mounts.set(mount.id,vault);
+        this.mountKeys.set(mount.id,key);
         this.warnings.delete(mount.id);
       } catch {
+        if (this.abort.signal.aborted) return;
+        this.unwatch(mount.id);
         this.mounts.delete(mount.id);
+        this.mountKeys.delete(mount.id);
         if (!this.warnings.has(mount.id)) console.warn(`PepsiDot 无法索引 Vault ${mount.id}：${mount.path}`);
         this.warnings.set(mount.id,mount.path);
       }

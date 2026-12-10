@@ -97,7 +97,7 @@ export class Skills {
         const { body, ...info } = skill;
         return [info];
       } catch { return []; }
-    });
+    }).sort((left, right) => left.name < right.name ? -1 : Number(left.name > right.name));
   }
 
   catalog(privacy: Privacy) {

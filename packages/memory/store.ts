@@ -188,14 +188,15 @@ export class Store {
     `).all(session, query).map(row => ({ ...row, body: JSON.parse(row.body) }));
   }
 
-  finish(turn: string, status: Extract<Event, { type: 'done' }>['status'], extract = true) {
-    const event = { type: 'done', turn, status } as const;
-    this.db.transaction(() => {
+  finish(turn: string, status: Extract<Event, { type: 'done' }>['status'], extract = true,
+    meta?: Extract<Event, { type: 'done' }>['meta']) {
+    const event = { type: 'done', turn, status, ...(meta && { meta }) } as const;
+    this.transaction(() => {
       this.db.prepare('UPDATE turns SET status = ?, extract_status = ? WHERE id = ?')
         .run(status, status === 'finished' && extract ? 'pending' : 'skipped', turn);
       this.append(turn, 'event', event);
       this.sessions.finish(turn);
-    })();
+    });
     return event;
   }
 

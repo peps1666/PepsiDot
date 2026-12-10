@@ -90,7 +90,7 @@ function assemble(
   const skills = new Skills(join(home, 'skills'));
   const tools = builtins(workspace, journal, store, config, memories, join(home, 'data', 'trash'), options.webReader);
   Object.assign(tools,browser.tools(),config.vaults.length ? vaults.tools() : {});
-  const mcp = new MCPHostManager(config.mcp, network, workspace.root);
+  const mcp = new MCPHostManager(config.mcp, network, workspace.root, { idleTtlMs: 5 * 60_000 });
   const agent = new AgentLoop(store, config, workspace, router, tools,
     approval, mcp, () => profileNames.map(profile), memories, skills);
   const lane = new SessionLane();
@@ -244,7 +244,7 @@ function assemble(
       offline.abort();
       try { await registry.close(); }
       finally {
-        const results = await Promise.allSettled([channels.close(), extractor?.close(), scheduler.close(), vaults.close(), browser.close()]);
+        const results = await Promise.allSettled([channels.close(), extractor?.close(), scheduler.close(), vaults.close(), browser.close(), mcp.close()]);
         for (const result of results) if (result.status === 'rejected') throw result.reason;
       }
     } };

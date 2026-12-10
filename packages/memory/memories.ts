@@ -94,14 +94,14 @@ export class Memories {
       const dim = values[0].length;
       const model = this.getMeta('embedding_model');
       if (model !== this.model || this.getMeta('embedding_dim') !== String(dim)) {
-        this.store.db.transaction(() => {
+        this.store.transaction(() => {
           this.store.db.exec(`DROP TABLE IF EXISTS memories_vec;
             CREATE VIRTUAL TABLE memories_vec USING vec0(memory_id TEXT PRIMARY KEY,
               embedding FLOAT[${dim}] distance_metric=cosine);`);
           const put = this.store.db.prepare('INSERT OR REPLACE INTO memory_meta VALUES (?,?)');
           put.run('embedding_model', this.model);
           put.run('embedding_dim', String(dim));
-        })();
+        });
       }
       this.embeddingChecked = true;
       return values;
@@ -224,9 +224,9 @@ export class Memories {
   }
 
   archive(id: string) {
-    this.store.db.transaction(() => {
+    this.store.transaction(() => {
       this.store.db.prepare("UPDATE memories SET status = 'archived',updated_at = ? WHERE id = ?").run(Date.now(), id);
       this.clearVector(id);
-    })();
+    });
   }
 }

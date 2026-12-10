@@ -29,11 +29,11 @@ function ollamaEmbed(backend: Omit<Extract<Config['local_embedding'], { provider
   network: OutboundNetworkAuditor): Embed {
   const url = localEndpoint(backend.url);
   const model = backend.model;
-  let localModel = false;
+  let verifiedUntil = 0;
   return async (scope, texts, signal, purpose) => {
     const send = network.for(scope, 'ollama_embed', url.origin, backend.allow_private_lan);
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(20_000)]);
-    if (!localModel) {
+    if (verifiedUntil <= Date.now()) {
       const check = await send(url.origin + '/api/show', {
         method: 'POST', headers: { 'content-type': 'application/json' }, signal: deadline,
         body: JSON.stringify({ model }),
@@ -41,16 +41,21 @@ function ollamaEmbed(backend: Omit<Extract<Config['local_embedding'], { provider
       if (!check.ok) await check.body?.cancel();
       const details = check.ok ? await check.json() as Record<string, unknown> : undefined;
       if (!details?.model_info || details.remote_host || details.remote_model) throw new Error('本机 Embedding 模型不可用');
-      localModel = true;
+      verifiedUntil = Date.now() + 45_000;
     }
     const input = embeddingInput(model, texts, purpose);
-    const response = await send(url.origin + '/api/embed', {
-      method: 'POST', headers: { 'content-type': 'application/json' },
-      signal: deadline,
-      body: JSON.stringify({ model, input }),
-    });
-    if (!response.ok) { await response.body?.cancel(); throw new Error('本地 Embedding 不可用'); }
-    return validateVectors((await response.json())?.embeddings, texts.length);
+    try {
+      const response = await send(url.origin + '/api/embed', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        signal: deadline,
+        body: JSON.stringify({ model, input }),
+      });
+      if (!response.ok) { await response.body?.cancel(); throw new Error('本地 Embedding 不可用'); }
+      return validateVectors((await response.json())?.embeddings, texts.length);
+    } catch (error) {
+      verifiedUntil = 0;
+      throw error;
+    }
   };
 }
 

@@ -65,16 +65,18 @@ export class TurnTrace {
 
   finish(privacy: Privacy, slot: Slot) {
     const db = this.store.db;
-    db.transaction(() => {
+    return this.store.transaction(() => {
       const charge = db.prepare<[string], { usd: number }>(
         "SELECT coalesce(sum(actual_usd),0) AS usd FROM usage_ledger WHERE turn_id=? AND status='settled'",
       ).get(this.turn)!.usd;
+      const durationMs = Date.now() - this.started;
       db.prepare(`INSERT INTO turn_traces VALUES (?,?,?,?,?,?,?,?,?,?)`).run(this.turn,this.session,privacy,
         this.prompts.at(-1)?.slot ?? slot,boundedArray([...this.recalled]),
         boundedArray(this.prompts),boundedArray(this.steps),
-        charge,Date.now()-this.started,this.started);
+        charge,durationMs,this.started);
       pruneTraces(this.store);
-    })();
+      return { totalUsd: charge, durationMs };
+    });
   }
 }
 

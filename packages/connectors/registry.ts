@@ -14,18 +14,25 @@ import { MailDigestEngine } from './mail-digest.js';
 import { MailWatcher, type DigestRow, type MailBatch, type MailClientFactory } from './mail-watcher.js';
 
 type Health = { status: string; detail?: string; tools?: number };
+type VaultPath = { workspace: Workspace; dev: number; ino: number };
 const health = (ok: boolean, detail?: string): Health => ({ status:ok ? 'connected' : 'error', detail });
 const configured = (enabled: boolean) => ({ status:enabled ? 'configured' : 'unconfigured' });
-function pathHealth(path: string, store: Store, config: Config) {
+function pathHealth(path: string, store: Store, config: Config, cache?: Map<string, VaultPath>) {
   if (!isAbsolute(path)) return health(false,'Vault 路径需为宿主机绝对路径');
+  let stat;
   try {
     accessSync(path,4);
-    if (!statSync(path).isDirectory()) return health(false,'Vault 路径需指向目录');
+    stat = statSync(path);
+    if (!stat.isDirectory()) return health(false,'Vault 路径需指向目录');
   } catch { return health(false,'目录不存在或不可读'); }
   if (!store.db.memory) {
     try {
       const home = dirname(dirname(store.db.name));
-      new Workspace(path,config.privacy_rules,home,config.privacy_rules_sensitive).resolve('.');
+      const prior = cache?.get(path);
+      const workspace = prior?.dev === stat.dev && prior.ino === stat.ino ? prior.workspace :
+        new Workspace(path,config.privacy_rules,home,config.privacy_rules_sensitive);
+      workspace.resolve('.');
+      if (prior?.workspace !== workspace) cache?.set(path, { workspace, dev: stat.dev, ino: stat.ino });
     } catch { return health(false,'Vault 路径未通过工作区沙箱校验'); }
   }
   return health(true);
@@ -44,6 +51,7 @@ export class ConnectorRegistry {
   private watchers: Map<string, MailWatcher>;
   private checks = new Map<string,Health & { testedAt: number }>();
   private stop = new AbortController();
+  private vaultPaths = new Map<string, VaultPath>();
 
   constructor(private config: Config, private store: Store, private adapters: ChannelAdapter[], private mcp: MCPHostManager,
     private network: OutboundNetworkAuditor, router: ModelRouter, deliver: MailBatch, mailClient?: MailClientFactory) {
@@ -53,7 +61,10 @@ export class ConnectorRegistry {
   }
 
   start() { this.watchers.forEach(watcher => watcher.start()); }
-  async close() { this.stop.abort(); await Promise.allSettled([...this.watchers.values()].map(watcher => watcher.close())); }
+  async close() {
+    this.stop.abort();
+    await Promise.allSettled([this.mcp.close(), ...[...this.watchers.values()].map(watcher => watcher.close())]);
+  }
   mail(id: string) { return this.watchers.get(id); }
 
   private cloudModels() {
@@ -87,7 +98,7 @@ export class ConnectorRegistry {
       mcp: this.config.mcp.map(server => ({ id:server.name,label:server.name,transport:server.transport,
         permission:'逐工具 L0/L2/L3', ...configured(true),...this.checks.get('mcp:' + server.name),...this.mcp.health(server.name) })),
       vaults: this.config.vaults.map(vault => ({ id:vault.id,label:vault.id,path:vault.path,privacy:vault.privacy,permission:'L0',
-        ...counts.get(vault.id),...pathHealth(vault.path,this.store,this.config) })),
+        ...counts.get(vault.id),...pathHealth(vault.path,this.store,this.config,this.vaultPaths) })),
       webhooks: Object.entries(this.config.webhooks).map(([id,hook]) => ({
         id,label:id,permission:'L0',...health(Boolean(process.env[hook.secret_env]),'HMAC 验证'),
         lastReceivedAt:db.prepare('SELECT max(received_at) at FROM webhook_events WHERE hook_id=?').pluck().get(id),
@@ -112,7 +123,7 @@ export class ConnectorRegistry {
           result = adapter?.test ? health(await adapter.test()) : health(false,'当前渠道未配置探测');
         }
       } else if (kind === 'mcp' && this.config.mcp.some(server => server.name === id)) {
-        const discovery = await this.mcp.discover({ privacy:'PUBLIC' },signal,() => {},id);
+        const discovery = await this.mcp.discover({ privacy:'PUBLIC' },signal,() => {},id,{ forceRefresh: true });
         try {
           const group = discovery.groups[id];
           result = group ? { ...health(true), tools:group.names.length } : health(false,'连接或工具列表读取失败');
@@ -173,7 +184,7 @@ export class ConnectorRegistry {
 
   followUp(id: string) {
     const db = this.store.db;
-    return db.transaction(() => {
+    return this.store.transaction(() => {
       const row = db.prepare<[string],DigestRow>('SELECT * FROM mail_events WHERE id=? AND is_valuable=1').get(id);
       if (!row) return;
       if (row.linked_session && this.store.sessions.get(row.linked_session)) return row.linked_session;
@@ -181,6 +192,6 @@ export class ConnectorRegistry {
       this.store.sessions.create(session,row.title || row.subject || '邮件跟进',row.privacy_level === 'STRICT_LOCAL' ? 'STRICT_LOCAL' : 'PUBLIC');
       db.prepare('UPDATE mail_events SET linked_session=? WHERE id=?').run(session,id);
       return session;
-    })();
+    });
   }
 }

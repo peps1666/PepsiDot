@@ -25,6 +25,7 @@ export class BrowserSandbox {
   private started?: Promise<BrowserContext>;
   private closing = false;
   private creating = new Map<string, Promise<Page>>();
+  private pageQueue: Promise<unknown> = Promise.resolve();
   private pages = new Map<string, Page>();
   private writable = new Set<Page>();
   private active = new WeakMap<Page,Meta>();
@@ -65,8 +66,10 @@ export class BrowserSandbox {
   }
 
   private async start() {
-    this.proxy.listen(0, '127.0.0.1');
-    await once(this.proxy, 'listening');
+    if (!this.proxy.listening) {
+      this.proxy.listen(0, '127.0.0.1');
+      await once(this.proxy, 'listening');
+    }
     const address = this.proxy.address();
     if (!address || typeof address === 'string') throw new Error('浏览器代理未启动');
     const context = await chromium.launchPersistentContext(this.profile, {
@@ -74,6 +77,13 @@ export class BrowserSandbox {
       headless: !!this.fixture, serviceWorkers: 'block', acceptDownloads: false,
       proxy: { server: 'http://127.0.0.1:' + address.port },
       args: ['--proxy-bypass-list=<-loopback>', '--disable-quic'],
+    });
+    const started = this.started;
+    context.once('close', () => {
+      if (this.started !== started) return;
+      this.started = undefined;
+      this.pages.clear();
+      this.writable.clear();
     });
     context.setDefaultTimeout(12_000);
     await context.routeWebSocket('**/*', socket => socket.close());
@@ -108,7 +118,11 @@ export class BrowserSandbox {
     meta.signal.throwIfAborted();
     const session = meta.scope.session ?? meta.scope.turn;
     const prior = this.pages.get(session);
-    if (prior && !prior.isClosed()) return prior;
+    if (prior && !prior.isClosed()) {
+      this.pages.delete(session);
+      this.pages.set(session, prior);
+      return prior;
+    }
     if (!create) throw new Error('请先打开网页');
     if (this.closing) throw new Error('浏览器已关闭');
     let pending = this.creating.get(session);
@@ -118,12 +132,28 @@ export class BrowserSandbox {
         this.started = undefined;
         throw error;
       });
-      pending = this.started.then(async context => {
+      const started = this.started;
+      pending = this.pageQueue.then(async () => {
+        const context = await started;
         if (this.closing) throw new Error('浏览器已关闭');
+        if (this.pages.size >= 8) {
+          const oldest = [...this.pages.values()].find(page => !this.active.has(page));
+          if (!oldest) throw new Error('浏览器页面均在使用中');
+          await oldest.close();
+        }
         const page = await context.newPage();
+        if (this.started !== started || this.closing || page.isClosed()) {
+          await page.close().catch(() => {});
+          throw new Error('浏览器页面已关闭');
+        }
         this.pages.set(session, page);
+        page.once('close', () => {
+          if (this.pages.get(session) === page) this.pages.delete(session);
+          this.writable.delete(page);
+        });
         return page;
       }).finally(() => this.creating.delete(session));
+      this.pageQueue = pending.catch(() => {});
       this.creating.set(session, pending);
     }
     const page = await pending;

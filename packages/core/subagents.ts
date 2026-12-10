@@ -37,7 +37,7 @@ async function delegate(router: ModelRouter, tools: Record<string,ToolDefinition
   };
   let privacy = parent.scope.privacy;
   const scope: Scope & {turn:string} = {
-    turn:parent.scope.turn,
+    turn:parent.scope.turn,session:parent.scope.session,
     get privacy() { return higherPrivacy(privacy, parent.scope.privacy); },
     set privacy(value) { privacy = higherPrivacy(privacy, value); upgrade(value); },
     priority:'P1',slot:'main',localOnly:parent.localOnly ?? parent.scope.localOnly,
@@ -55,8 +55,9 @@ async function delegate(router: ModelRouter, tools: Record<string,ToolDefinition
   try {
     for (let step=0;step<task.max_steps;step++) {
       signal.throwIfAborted();
-      const visible = Object.fromEntries(Object.entries(tools).filter(([,tool]) =>
-        tool.local || scope.privacy !== 'STRICT_LOCAL' && !scope.localOnly));
+      const visible = Object.fromEntries(Object.keys(tools).sort()
+        .filter(name => tools[name].local || scope.privacy !== 'STRICT_LOCAL' && !scope.localOnly)
+        .map(name => [name, tools[name]]));
       const reply = await router.generate(scope,{messages,tools:visible,signal,onText(){},maxOutputTokens:1600});
       signal.throwIfAborted();
       if (!reply.calls.length) { text=reply.text; status='finished'; break; }

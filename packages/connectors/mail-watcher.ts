@@ -103,6 +103,7 @@ class MailFolder {
   async sync() {
     if (!process.env[credentialEnv(this.account)] || this.signal.aborted) return this.status();
     this.start();
+    const needsConnection = !this.client?.usable || this.phase === 'connecting';
     const interrupted = this.backoff;
     interrupted?.abort();
     const until = Date.now()+12_000;
@@ -110,7 +111,12 @@ class MailFolder {
       if (this.phase === 'backoff' && this.backoff !== interrupted) return this.status();
       await delay(100, undefined, { signal: this.signal }).catch(() => {});
     }
-    if (!this.signal.aborted && this.client?.usable && this.phase !== 'connecting') await this.request().catch(() => {});
+    if (!this.signal.aborted && this.client?.usable && this.phase !== 'connecting') {
+      // The reconnect already scans the mailbox. A second scan would hide any
+      // errors from that scan before the manual sync returns its status.
+      const pending = this.active ?? (needsConnection ? undefined : this.request());
+      await pending?.catch(() => {});
+    }
     return this.status();
   }
 
@@ -237,7 +243,7 @@ class MailFolder {
         write(last, ingestError);
       }
     } else {
-      write(previous.last_uid, previous.last_error);
+      write(previous.last_uid);
     }
     await this.flush(scanned);
   }

@@ -1,4 +1,5 @@
 import { Bot, InlineKeyboard } from 'grammy';
+import { setTimeout as delay } from 'node:timers/promises';
 import type { Ticket } from '../shared/protocol.js';
 import { sendChannelText, itemLabel, retryChannelSend, type ChannelAdapter } from './types.js';
 
@@ -110,14 +111,39 @@ export function telegramAdapter(owner: string, token: string): ChannelAdapter {
         await ctx.answerCallbackQuery({ text: result });
       });
       bot.catch(() => console.error('PepsiDot Telegram 消息处理失败'));
-      status = 'connecting';
-      void bot.start({ allowed_updates: ['message', 'callback_query'], onStart: () => { status = 'connected'; } })
-        .catch(() => { status = 'error'; console.error('PepsiDot Telegram 长轮询失败'); });
+      const stop = new AbortController();
+      const poll = async () => {
+        let wait = 1_000;
+        while (!stop.signal.aborted) {
+          const attempt = Date.now();
+          status = 'connecting';
+          try {
+            await bot.init?.(stop.signal as Parameters<typeof bot.init>[0]);
+            if (stop.signal.aborted) break;
+            await bot.start({ allowed_updates: ['message', 'callback_query'],
+              onStart: () => { if (!stop.signal.aborted) status = 'connected'; } });
+          } catch {
+            if (!stop.signal.aborted) console.error('PepsiDot Telegram 长轮询失败');
+          } finally {
+            if (bot.isRunning()) await bot.stop().catch(() => {});
+          }
+          if (stop.signal.aborted) break;
+          if (Date.now() - attempt >= 60_000) wait = 1_000;
+          status = 'backoff';
+          await delay(wait, undefined, { signal: stop.signal, ref: false }).catch(() => {});
+          wait = Math.min(60_000, wait * 2);
+        }
+      };
+      const polling = poll();
       return async () => {
+        stop.abort();
         cards.clear();
         verificationCards.clear();
         try { if (bot.isRunning()) await bot.stop(); }
-        finally { status = 'configured'; }
+        finally {
+          await polling;
+          status = 'configured';
+        }
       };
     },
     async send(payload, signal) {

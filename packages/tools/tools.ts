@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, copyFileSync, constants, openSync, fstatSync, lstatSync, readSync, renameSync, unlinkSync } from 'node:fs';
-import { basename, join, matchesGlob } from 'node:path';
+import { createHash } from 'node:crypto';
+import { closeSync, constants, openSync, fstatSync, readSync } from 'node:fs';
+import { basename, matchesGlob } from 'node:path';
 import { promisify } from 'node:util';
 import { Script } from 'node:vm';
 import { z } from 'zod';
@@ -10,7 +10,6 @@ import type { Store } from '../memory/store.js';
 import type { Mutation } from '../shared/protocol.js';
 import { externalContent } from '../shared/content.js';
 import { encodeMemory, memoryDraft, type Memories } from '../memory/memories.js';
-import { markedPrivate } from './workspace.js';
 import type { Scope } from '../router/network.js';
 import type { ToolSpec } from '../router/models.js';
 import { childEnvironment } from './mcp.js';
@@ -36,7 +35,7 @@ export type ToolDefinition = ToolSpec & {
   parse: (input: unknown) => Record<string, unknown>;
   approvalInput?: (input: Record<string, unknown>, meta?: Meta) => Record<string, unknown>;
   splitApproval?: (input: Record<string, unknown>) => Record<string, unknown>[];
-  privateTarget?: (input: Record<string, unknown>) => boolean;
+  privateTarget?: (input: Record<string, unknown>, meta?: Meta) => boolean;
   run: (input: Record<string, unknown>, meta: Meta) => string | Promise<string>;
 };
 
@@ -85,7 +84,7 @@ function digestFile(path: string) {
 }
 
 export function builtins(workspace: Workspace, journal: WorkspaceMutationJournal, store: Store, config: Config,
-  memories: Memories, trash: string, webReader = readWebPage) {
+  memories: Memories, _trash: string, webReader = readWebPage) {
   const inspect = (path: string, meta: Meta) => {
     if (workspace.isPrivate(path)) meta.taint();
     else if (workspace.isSensitive(path)) meta.sensitive?.();
@@ -174,19 +173,12 @@ export function builtins(workspace: Workspace, journal: WorkspaceMutationJournal
     web_fetch: define('读取公开 HTTPS 网页的正文', z.strictObject({ url: z.url() }), 'L0', false,
       async ({ url }, meta) => externalContent(await webReader(url, meta.scope, store, meta.signal))),
     delete_file: define('将指定文件软删除到回收目录，每条路径单独审批',
-      z.strictObject({ paths: z.array(file).min(1).max(30) }), 'L2', true, ({ paths }) => {
-        const sources = [...new Set(paths)].map(path => {
-          const source = workspace.resolve(path);
-          if (!lstatSync(source).isFile()) throw new Error('仅支持删除普通文件');
-          return source;
-        });
-        for (const source of sources) {
-          const target = join(trash, randomUUID() + '-' + basename(source));
-          try { renameSync(source, target); } catch (error) {
-            if ((error as NodeJS.ErrnoException).code !== 'EXDEV') throw error;
-            copyFileSync(source, target, constants.COPYFILE_EXCL);
-            unlinkSync(source);
-          }
+      z.strictObject({ paths: z.array(file).min(1).max(30) }), 'L2', true, ({ paths }, meta) => {
+        for (const path of new Set(paths)) {
+          meta.signal.throwIfAborted();
+          if (deletePrivacy(path, meta)) meta.taint();
+          meta.signal.throwIfAborted();
+          meta.mutation(journal.remove(meta.scope.turn, path));
         }
         return '已移入回收目录：' + paths.join('、');
       }),
@@ -209,11 +201,13 @@ export function builtins(workspace: Workspace, journal: WorkspaceMutationJournal
     const path = (input.paths as string[])[0];
     return { path, target_sha256: digestFile(workspace.resolve(path)) };
   };
-  tools.delete_file.privateTarget = input => (input.paths as string[]).some(path => {
-    if (workspace.isPrivate(path)) return true;
-    const head = workspace.readOptional(path, 16_384);
-    return !!head && markedPrivate(head.toString('utf8'));
-  });
+  function deletePrivacy(path: string, meta?: Meta) {
+    const head = workspace.readOptional(path, 16_384)?.toString('utf8');
+    if (workspace.isPrivate(path, head)) return true;
+    if (workspace.isSensitive(path, head)) meta?.sensitive?.();
+    return false;
+  }
+  tools.delete_file.privateTarget = (input, meta) => (input.paths as string[]).some(path => deletePrivacy(path, meta));
   const names = Object.keys(config.commands);
   if (names.length) {
     tools.run_command = define('申请运行用户配置的固定命令，需要逐项审批',

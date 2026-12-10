@@ -48,6 +48,10 @@ export type MemoryKind = 'fact' | 'preference' | 'episode' | 'person' | 'todo_co
 export type MemoryPrivacy = Privacy | 'STANDARD';
 export type MemoryDraft = { kind: MemoryKind; content: string; importance: number; privacy_level: MemoryPrivacy };
 export type MemoryRecord = MemoryDraft & { id: string; status: 'active' | 'superseded' | 'archived'; updated_at: number };
+export type DoneMeta = { slot?: string; provider?: string; model?: string; totalUsd?: number; durationMs?: number;
+  contextTokens?: number; maxContextTokens?: number; compacted?: boolean };
+export type SyncEvent = { type: 'sync'; topic: 'sessions' | 'memories' | 'skills' | 'schedule' | 'approvals' |
+  'profiles' | 'apps' | 'workspace'; session?: string; action?: string };
 export type Event = { at?: string } & (
   | { type:'BROWSER_HANDOFF'; turn:string; reason:string; url:string }
   | { type: 'start'; turn: string; text: string; requestId?: string }
@@ -57,5 +61,5 @@ export type Event = { at?: string } & (
   | { type: 'mutation'; turn: string; mutation: Mutation }
   | { type: 'approval'; turn: string; ticket: Ticket }
   | { type: 'privacy'; turn: string; privacy: Privacy }
-  | { type: 'done'; turn: string; status: 'finished' | 'cancelled' | 'failed' | 'interrupted' }
+  | { type: 'done'; turn: string; status: 'finished' | 'cancelled' | 'failed' | 'interrupted'; meta?: DoneMeta }
 );

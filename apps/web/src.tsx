@@ -26,13 +26,8 @@ import { storage } from './lib/storage.js';
 import './styles.css';
 
 type PendingApproval = { id: string; session: string; pendingCount: number; expiresAt: number };
-type SyncFrame = {
-  type: 'sync';
-  topic: 'sessions' | 'memories' | 'skills' | 'schedule' | 'approvals' | 'profiles' | 'apps' | 'workspace';
-  session?: string;
-  action?: string;
-};
 type GatewayMessage = Parameters<Parameters<typeof useGatewayWs>[1]>[0];
+type SyncFrame = Parameters<NonNullable<NonNullable<Parameters<typeof useGatewayWs>[2]>['onSync']>>[0];
 const mailSeenKey = 'pepsidot-mail-seen-at';
 const viewCommands = [
   ['已连接应用', 'apps', 'apps mail'], ['记忆宫殿', 'memory', 'memory'],
@@ -102,9 +97,10 @@ function App() {
   const [conflict, setConflict] = useState<{ path: string; views: Conflict }>();
   const [ticketId, setTicketId] = useState<string>();
   const profileDirty = useRef(false);
+  const skillsDirty = useRef(false);
   const [leaveProfile, setLeaveProfile] = useState<() => void>();
   const navigate = (change: () => void) => {
-    if (profileDirty.current) setLeaveProfile(() => change);
+    if (profileDirty.current || skillsDirty.current) setLeaveProfile(() => change);
     else change();
   };
   const goTo = (next: View) => navigate(() => { setView(next); setTraceTurn(undefined); setMenuOpen(false); });
@@ -227,27 +223,27 @@ function App() {
     storage.set('pepsidot-last-session', sessionKey);
   }, [sessionKey]);
 
-  const connected = useGatewayWs(sessionKey, (item: GatewayMessage | SyncFrame, firstSnapshot) => {
+  const handleSync = (item: SyncFrame) => {
     if (activeSession.current !== sessionKey) return;
-    if (item.type === 'sync') {
-      if (item.topic === 'sessions') {
-        if (item.action === 'purged' && item.session) {
-          storage.remove('pepsidot-draft:' + item.session);
-          if (item.session === sessionKey) {
-            if (sessionKey === 'main') resetMain();
-            else switchSession('main', true);
-            setRevision(value => value + 1);
-            return;
-          }
+    if (item.topic === 'sessions') {
+      if (item.action === 'purged' && item.session) {
+        storage.remove('pepsidot-draft:' + item.session);
+        if (item.session === sessionKey) {
+          if (sessionKey === 'main') resetMain();
+          else switchSession('main', true);
+          setRevision(value => value + 1);
+          return;
         }
-        if (item.session === sessionKey) refreshSessions();
-        else setRevision(value => value + 1);
       }
-      if (item.topic === 'approvals' && !optionalApprovalsMissing) setApprovalRevision(value => value + 1);
-      if (item.topic === 'apps') setAppsRevision(value => value + 1);
-      if (item.topic === 'workspace') setWorkspaceRevision(value => value + 1);
-      return;
+      if (item.session === sessionKey) refreshSessions();
+      else setRevision(value => value + 1);
     }
+    if (item.topic === 'approvals' && !optionalApprovalsMissing) setApprovalRevision(value => value + 1);
+    if (item.topic === 'apps') setAppsRevision(value => value + 1);
+    if (item.topic === 'workspace') setWorkspaceRevision(value => value + 1);
+  };
+  const receiveGatewayMessage = (item: GatewayMessage, firstSnapshot: boolean) => {
+    if (activeSession.current !== sessionKey) return;
     if (item.type === 'notification') {
       if (item.source === 'system') {
         setAnnouncement(item.text);
@@ -273,7 +269,7 @@ function App() {
       }
       setSessionInfo(item.session);
       setSessionMail(item.mail);
-      setRevision(value => value + 1);
+      if (!firstSnapshot) setRevision(value => value + 1);
       setWorkspace(item.workspace);
       setEvents(previous => firstSnapshot ? item.events : mergeSnapshot(previous, item.events));
       setMutations(previous => ({ ...previous, ...Object.fromEntries(item.mutations.map(change => [change.id, change])) }));
@@ -309,7 +305,8 @@ function App() {
       setTickets(old => ({ ...old, [item.ticket.id]: item.ticket }));
       if (item.ticket.items.some(entry => entry.status === 'PENDING')) setTicketId(item.ticket.id);
     }
-  });
+  };
+  const connected = useGatewayWs(sessionKey, receiveGatewayMessage, { onSync: handleSync });
 
   useEffect(() => {
     const query = filter.trim();
@@ -754,6 +751,8 @@ function App() {
                 onEarlier={cursor ? () => loadEarlier(cursor).catch(report) : undefined}
                 onRetry={retry}
                 onResubmit={resubmit}
+                onTrace={id => { setTraceTurn(id); setView({ kind: 'trace' }); }}
+                onClearHighlight={() => setJump(undefined)}
                 mutations={mutations}
                 tickets={tickets}
                 privacy={privacy}
@@ -780,7 +779,7 @@ function App() {
             desktop={desktop} onDesktop={() => void toggleDesktop()} />}
           {view.kind === 'system' && <SystemPanel />}
           {view.kind === 'memory' && <MemoryPanel api={api} />}
-          {view.kind === 'skills' && <SkillsPanel onUse={name => {
+          {view.kind === 'skills' && <SkillsPanel onDirtyChange={dirty => { skillsDirty.current = dirty; }} onUse={name => {
             updateDraft(`请启用技能 ${name} 并协助处理：${draft ? '\n' + draft : ''}`);
             goTo({ kind: 'chat' });
           }} />}
@@ -847,6 +846,7 @@ function App() {
             <button type="button" onClick={() => setLeaveProfile(undefined)}>继续编辑</button>
             <button type="button" className="danger" onClick={() => {
               profileDirty.current = false;
+              skillsDirty.current = false;
               setLeaveProfile(undefined);
               leaveProfile();
             }}>放弃修改</button>

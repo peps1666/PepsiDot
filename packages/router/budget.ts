@@ -5,6 +5,8 @@ import type { Priority, Slot } from '../shared/protocol.js';
 
 type Price = Config['pricing'][string];
 type Usage = { input: number; output: number; cached: number };
+type ModelUsage = { provider: string; model: string; usd: number; requests: number;
+  inputTokens: number; outputTokens: number; cachedTokens: number };
 type Request = {
   turn?: string; slot: Slot; priority: Priority; provider: string; model: string;
   price?: Price; estimatedInput: number; maxOutput: number; signal?: AbortSignal;
@@ -52,8 +54,10 @@ export class BudgetLedger {
     return { date, month, timezone: this.config.timezone,
       day: { ...day, cap: this.config.daily_hard_cap_usd },
       monthly: { ...monthly, cap: this.config.monthly_hard_cap_usd },
-      models: this.store.db.prepare<[string], { provider: string; model: string; usd: number; requests: number }>(`
-        SELECT provider, model, sum(actual_usd) AS usd, count(*) AS requests FROM usage_ledger
+      models: this.store.db.prepare<[string], ModelUsage>(`
+        SELECT provider, model, sum(actual_usd) AS usd, count(*) AS requests,
+          coalesce(sum(input_tokens),0) AS inputTokens, coalesce(sum(output_tokens),0) AS outputTokens,
+          coalesce(sum(cached_tokens),0) AS cachedTokens FROM usage_ledger
         WHERE billing_month=? AND status='settled' GROUP BY provider,model ORDER BY usd DESC
       `).all(month) };
   }

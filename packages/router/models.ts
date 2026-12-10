@@ -18,8 +18,10 @@ export type Generation = {
   maxOutputTokens?: number;
   purpose?: 'summary';
 };
+export type GenerationMeta = { slot: Slot; provider: string; model: string;
+  usage?: { input: number; output: number; cached: number } };
 export interface ModelRouter {
-  generate(scope: Scope, request: Generation): Promise<{ text: string; calls: ToolCall[] }>;
+  generate(scope: Scope, request: Generation): Promise<{ text: string; calls: ToolCall[]; meta?: GenerationMeta }>;
 }
 type ModelChoice = NonNullable<Config['slots']['main']>['primary'];
 const probeTtlMs = 45_000;
@@ -226,7 +228,7 @@ export class SdkModelRouter implements ModelRouter {
           catch (error) { if (!received) throw error; }
           settle();
         }
-        return { text, calls };
+        return { text, calls, meta: { slot, provider: candidate.provider, model: candidate.model, usage } };
       } catch (error) {
         if (!(error instanceof BudgetError)) invalidate?.();
         settle();
