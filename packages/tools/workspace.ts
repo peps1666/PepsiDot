@@ -1,5 +1,5 @@
 import {
-  closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, openSync, readFileSync,
+  closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync,
   readdirSync, readSync, realpathSync, renameSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
@@ -37,10 +37,10 @@ export class Workspace {
     readOnlyMounts: string[] = []) {
     this.root = realpathSync(root);
     const dataHome = realpathSync(home);
-    if (within(join(dataHome, 'data'), this.root) || within(join(dataHome, 'skills'), this.root)) {
+    if (!relative(dataHome, this.root) || within(join(dataHome, 'data'), this.root) || within(join(dataHome, 'skills'), this.root)) {
       throw new Error('工作区与内部数据目录重叠');
     }
-    this.protectedPaths = ['config.yaml', 'SOUL.md', 'USER.md', 'data', 'skills', 'logs']
+    this.protectedPaths = ['config.yaml', 'SOUL.md', 'USER.md', 'HEARTBEAT.md', 'data', 'skills', 'logs']
       .map(name => join(dataHome, name));
     for (const mount of readOnlyMounts) this.protectedPaths.push(existsSync(mount) ? realpathSync(mount) : resolve(mount));
   }
@@ -54,16 +54,21 @@ export class Workspace {
     }
     let path = this.root;
     if (this.protectedPaths.some(root => within(root, path))) throw new Error('L3 路径沙箱拦截');
-    for (const [index, piece] of pieces.entries()) {
+    let missing = false;
+    for (const piece of pieces) {
       path = join(path, piece);
       if (this.protectedPaths.some(protectedPath => within(protectedPath, path))) {
         throw new Error('L3 路径沙箱拦截');
       }
+      if (missing) continue;
       let stat;
       try {
         stat = lstatSync(path);
       } catch (error) {
-        if (isMissing(error) && allowMissing && index === pieces.length - 1) return path;
+        if (isMissing(error) && allowMissing) {
+          missing = true;
+          continue;
+        }
         throw error;
       }
       if (stat.isSymbolicLink() || !within(this.root, realpathSync(path)) ||
@@ -72,6 +77,20 @@ export class Workspace {
       }
     }
     return path;
+  }
+
+  createParents(input: string) {
+    const target = this.resolve(input, true);
+    const parents = relative(this.root, dirname(target)).split(sep);
+    if (target === this.root || !parents[0]) return;
+    for (let i = 1; i <= parents.length; i++) {
+      const path = parents.slice(0, i).join(sep);
+      try { mkdirSync(this.resolve(path, true)); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+        if (!lstatSync(this.resolve(path)).isDirectory()) throw new Error('工作区父路径不是目录');
+      }
+    }
   }
 
   readOptional(input: string, prefix?: number): Buffer | null {
@@ -161,17 +180,33 @@ export function markedSensitive(text: string) {
 export function atomicWrite(path: string, body: Buffer | string, verify = () => {}) {
   const temp = join(dirname(path), `.pepsidot-${randomUUID()}.tmp`);
   const fd = openSync(temp, 'wx', 0o600);
+  let written = false;
+  let renamed = false;
   try {
     try {
       writeFileSync(fd, body);
       fsyncSync(fd);
+      written = true;
     } finally {
-      closeSync(fd);
+      try { closeSync(fd); }
+      catch (error) { if (written) throw error; }
     }
-    verify();
-    renameSync(temp, path);
+    let pause: Int32Array | undefined;
+    for (let attempt = 0; ; attempt++) {
+      verify();
+      try {
+        renameSync(temp, path);
+        renamed = true;
+        break;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (process.platform !== 'win32' || attempt >= 3 || (code !== 'EPERM' && code !== 'EBUSY')) throw error;
+        pause ??= new Int32Array(new SharedArrayBuffer(4));
+        Atomics.wait(pause, 0, 0, 10 * (attempt + 1));
+      }
+    }
   } finally {
-    if (existsSync(temp)) unlinkSync(temp);
+    if (!renamed) try { unlinkSync(temp); } catch { /* Preserve the write error. */ }
   }
 }
 
@@ -205,7 +240,8 @@ export class WorkspaceMutationJournal {
     };
     this.store.saveMutation(turn, mutation);
     try {
-      atomicWrite(diskPath, after, () => this.verify(path, mutation.beforeHash));
+      this.workspace.createParents(path);
+      atomicWrite(this.workspace.resolve(path, true), after, () => this.verify(path, mutation.beforeHash));
     } catch (error) {
       this.store.mutationStatus(mutation.id, 'failed');
       throw error;
@@ -240,35 +276,34 @@ export class WorkspaceMutationJournal {
   }
 
   undo(id: string): { mutation: Mutation } | { conflict: Conflict } {
-    const mutation = this.store.mutation(id);
-    if (!mutation || mutation.status !== 'applied') throw new Error('该改动无法撤销');
-    const diskPath = this.workspace.resolve(mutation.path, true);
-    const current = this.workspace.readOptional(mutation.path);
-    const before = mutation.beforeHash === null ? null : this.load(mutation.beforeHash);
-    if (current === null || hash(current) !== mutation.afterHash) {
-      return { conflict: {
-        before: before?.toString('utf8') ?? null,
-        after: this.load(mutation.afterHash).toString('utf8'),
-        current: current?.toString('utf8') ?? null,
-      } };
-    }
-    const verify = () => this.verify(mutation.path, mutation.afterHash);
-    this.store.mutationStatus(id, 'undoing');
+    const claim = this.store.db.prepare("UPDATE workspace_mutations SET status='undoing' WHERE id=? AND status='applied'");
+    if (!claim.run(id).changes) throw new Error('该改动无法撤销');
+    let status: 'applied' | 'undone' = 'applied';
     try {
+      const mutation = this.store.mutation(id)!;
+      const diskPath = this.workspace.resolve(mutation.path, true);
+      const current = this.workspace.readOptional(mutation.path);
+      const before = mutation.beforeHash === null ? null : this.load(mutation.beforeHash);
+      if (current === null || hash(current) !== mutation.afterHash) {
+        return { conflict: {
+          before: before?.toString('utf8') ?? null,
+          after: this.load(mutation.afterHash).toString('utf8'),
+          current: current?.toString('utf8') ?? null,
+        } };
+      }
+      const verify = () => this.verify(mutation.path, mutation.afterHash);
       if (before === null) {
         // The workspace and the trash directory may be on different disks.
-        atomicWrite(join(this.trash, `${mutation.id}-${basename(diskPath)}`), current);
+        atomicWrite(join(this.trash, mutation.id + '-' + basename(diskPath)), current);
         verify();
         unlinkSync(diskPath);
       } else {
         atomicWrite(diskPath, before, verify);
       }
-    } catch (error) {
-      this.store.mutationStatus(id, 'applied');
-      throw error;
+      mutation.status = status = 'undone';
+      return { mutation };
+    } finally {
+      this.store.mutationStatus(id, status);
     }
-    mutation.status = 'undone';
-    this.store.mutationStatus(id, mutation.status);
-    return { mutation };
   }
 }

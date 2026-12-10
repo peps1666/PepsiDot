@@ -3,6 +3,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
 import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js';
+import { externalContent } from '../shared/content.js';
 import type { McpConfig } from '../shared/config.js';
 import type { OutboundNetworkAuditor, Scope } from '../router/network.js';
 import type { ToolDefinition } from './tools.js';
@@ -49,7 +50,7 @@ export class MCPHostManager {
         const options = { signal, timeout: server.timeout_ms };
         const definitions = [];
         const group = { description: server.description, names: [] as string[] };
-        groups[server.name] = group;
+        const serverTools: Record<string, ToolDefinition> = {};
         let cursor: string | undefined;
         for (let page = 0; page < 8; page++) {
           const result = await client.listTools(cursor ? { cursor } : undefined, options);
@@ -65,7 +66,7 @@ export class MCPHostManager {
             || definition.annotations?.destructiveHint === true;
           const level = irreversible && configured === 'L0' ? 'L2' : configured;
           if (level !== 'L3') group.names.push(name);
-          tools[name] = {
+          serverTools[name] = {
             description: definition.description ?? definition.name,
             schema: definition.inputSchema, level, local: false,
             parse: input => {
@@ -76,11 +77,21 @@ export class MCPHostManager {
               if (meta.scope.privacy === 'STRICT_LOCAL') throw new Error('STRICT_LOCAL 已禁用 MCP');
               const result = await client.callTool({ name: definition.name, arguments: input }, CallToolResultSchema,
                 { signal: meta.signal, timeout: server.timeout_ms });
-              if (result.isError) throw new Error('MCP 工具报告执行失败');
-              return JSON.stringify(result);
+              if (result.isError) {
+                const content = Array.isArray(result.content) ? result.content : [];
+                const detail = content.flatMap(item => item?.type === 'text' && typeof item.text === 'string' ? [item.text] : [])
+                  .join(' ').replace(/\s+/g, ' ').trim().slice(0, 400);
+                throw new Error('MCP 工具报告执行失败' + (detail ? '：' + detail : ''));
+              }
+              const output = Buffer.from(JSON.stringify(result).replaceAll('<', '\\u003c'));
+              const maxBytes = 65_536 - Buffer.byteLength(externalContent('…'));
+              return externalContent(output.length <= maxBytes ? output.toString() :
+                new TextDecoder().decode(output.subarray(0, maxBytes), { stream: true }) + '…');
             },
           };
         }
+        Object.assign(tools, serverTools);
+        groups[server.name] = group;
         this.status.set(server.name,{ status:'connected',tools:group.names.length,testedAt:Date.now() });
       } catch {
         delete groups[server.name];

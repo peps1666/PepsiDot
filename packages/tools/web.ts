@@ -29,12 +29,13 @@ export async function readWebPage(input: string, scope: Scope, store: Store, sig
   deadline.throwIfAborted();
   const path = url.pathname + url.search;
   store.audit(scope.turn, 'web', url.host, scope.privacy, Buffer.byteLength('GET ' + path + ' ' + url.host), false);
-  const body = await new Promise<string>((resolve, reject) => {
+  const { body, html } = await new Promise<{ body: string; html: boolean }>((resolve, reject) => {
     const outgoing = request({
       hostname: address, servername: url.hostname, path, headers: { host: url.host }, signal: deadline,
       agent: false,
     }, response => {
-      if (response.statusCode !== 200 || !/^text\/(?:html|plain)\b/i.test(response.headers['content-type'] ?? '')) {
+      const contentType = response.headers['content-type'] ?? '';
+      if (response.statusCode !== 200 || !/^text\/(?:html|plain)\b/i.test(contentType)) {
         response.destroy();
         reject(new Error('网页未返回可读取的文本'));
         return;
@@ -47,11 +48,28 @@ export async function readWebPage(input: string, scope: Scope, store: Store, sig
         else chunks.push(chunk);
       });
       response.on('error', reject);
-      response.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+      response.on('end', () => {
+        const bytes = Buffer.concat(chunks);
+        const charset = /charset\s*=\s*["']?([\w.-]+)/i.exec(contentType)?.[1];
+        let decoder: TextDecoder;
+        try { decoder = new TextDecoder(charset ?? 'utf-8'); }
+        catch { decoder = new TextDecoder(); }
+        resolve({ body: decoder.decode(bytes), html: /^text\/html\b/i.test(contentType) });
+      });
     });
     outgoing.on('error', reject);
     outgoing.end();
   });
-  return body.replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, ' ')
-    .replace(/<!--[^]*?-->|<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+  const entities: Record<string, string> = { nbsp: ' ', amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
+  const text = (html ? body.replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, ' ')
+    .replace(/<!--[\s\S]*?-->|<[^>]+>/g, ' ')
+    .replace(/&(#x[0-9a-f]+|#\d+|nbsp|amp|lt|gt|quot|apos);/gi, (entity, name: string) => {
+      if (!name.startsWith('#')) return entities[name.toLowerCase()];
+      const hex = name[1].toLowerCase() === 'x';
+      const point = parseInt(name.slice(hex ? 2 : 1), hex ? 16 : 10);
+      return point > 0 && point <= 0x10ffff && !(point >= 0xd800 && point <= 0xdfff)
+        ? String.fromCodePoint(point) : entity;
+    }) : body).replace(/\s+/g, ' ').trim();
+  const bytes = Buffer.from(text);
+  return bytes.length <= 65_536 ? text : new TextDecoder().decode(bytes.subarray(0, 65_536), { stream: true });
 }

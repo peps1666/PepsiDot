@@ -1,10 +1,10 @@
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createTwoFilesPatch } from 'diff';
 import { parse, stringify } from 'yaml';
 import { z } from 'zod';
 import type { Privacy } from '../shared/protocol.js';
-import { atomicWrite } from './workspace.js';
+import { atomicWrite, FILE_LIMIT } from './workspace.js';
 import { define } from './tools.js';
 
 const nameSchema = z.string().regex(/^[a-z0-9][a-z0-9-]{0,40}$/);
@@ -23,6 +23,22 @@ const seeds = [
   ['deep-research', '整理问题、证据与结论', '从本地资料开始，按问题、证据、结论整理。可联网时补充公开来源。标注事实和推断。'],
 ] as const;
 
+function statOptional(path: string) {
+  try { return lstatSync(path); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+}
+
+function readMarkdown(path: string, optional = false) {
+  const stat = statOptional(path);
+  if (!stat && optional) return '';
+  if (!stat?.isFile() || stat.size > FILE_LIMIT) throw new Error('技能需要 512 KiB 以内的普通 Markdown 文件');
+  const raw = readFileSync(path);
+  if (raw.length > FILE_LIMIT) throw new Error('技能超过 512 KiB');
+  return raw.toString('utf8');
+}
+
 function writeMarkdown(input: Draft) {
   const { body, ...header } = input;
   return '---\n' + stringify(header) + '---\n\n' + body + '\n';
@@ -31,7 +47,7 @@ function writeMarkdown(input: Draft) {
 export class Skills {
   constructor(private root: string) {
     for (const [name, description, body] of seeds) {
-      if (!existsSync(join(this.root, name))) this.write({ name, description, body,
+      if (!statOptional(join(this.root, name))) this.write({ name, description, body,
         requires_network: false, privacy_floor: 'PUBLIC' });
     }
   }
@@ -39,14 +55,16 @@ export class Skills {
   private path(name: string) {
     const folder = join(this.root, nameSchema.parse(name));
     const path = join(folder, 'SKILL.md');
-    if ((existsSync(folder) && !lstatSync(folder).isDirectory()) ||
-      (existsSync(path) && !lstatSync(path).isFile())) throw new Error('技能目录只能包含本地 Markdown 文件');
+    const dir = statOptional(folder);
+    if (dir && !dir.isDirectory()) throw new Error('技能目录只能包含本地 Markdown 文件');
+    const file = statOptional(path);
+    if (file && !file.isFile()) throw new Error('技能目录只能包含本地 Markdown 文件');
     return path;
   }
 
   private read(name: string) {
-    const raw = readFileSync(this.path(name), 'utf8');
-    const match = raw.match(/^\uFEFF?---\r?\n([\s\S]+?)\r?\n---(?:\r?\n|$)([\s\S]*)/);
+    const raw = readMarkdown(this.path(name));
+    const match = raw.match(/^\uFEFF?---[ \t]*\r?\n([\s\S]+?)\r?\n---[ \t]*(?:\r?\n|$)([\s\S]*)/);
     if (!match) throw new Error('技能缺少 Frontmatter');
     const info = metadata.parse(parse(match[1]));
     if (info.name !== name) throw new Error('技能名与目录不一致');
@@ -73,6 +91,7 @@ export class Skills {
     const save = define('经人工审批保存声明式 SKILL.md，审批时展示 Diff', draft, 'L2', true,
       (input, meta) => {
         if (input.privacy_floor === 'STRICT_LOCAL') meta.taint();
+        if (input.privacy_floor === 'SENSITIVE') meta.sensitive?.();
         this.write(input);
         return '已保存技能 ' + input.name;
       });
@@ -80,7 +99,7 @@ export class Skills {
     save.approvalInput = (input, meta) => {
       const chosen = draft.parse(input);
       const path = this.path(chosen.name);
-      const before = existsSync(path) ? readFileSync(path, 'utf8') : '';
+      const before = readMarkdown(path, true);
       return {
         name: chosen.name, privacy_floor: chosen.privacy_floor,
         diff: createTwoFilesPatch('SKILL.md', 'SKILL.md', before, writeMarkdown(chosen), '', ''),

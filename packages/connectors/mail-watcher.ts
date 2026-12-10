@@ -52,6 +52,7 @@ const stableId = (folder: string, validity: string, uid: number) =>
 export class MailWatcher {
   private readonly stop = new AbortController();
   private readonly workers: MailFolder[];
+  private reportedMissingCredential = false;
   constructor(readonly account: MailAccount, store: Store, digest: MailDigestEngine, deliver: MailBatch,
     readonly audit: OutboundNetworkAuditor, readonly makeClient: MailClientFactory = imapClient) {
     this.workers = account.folders.map(folder => new MailFolder(this,folder,store,digest,deliver,this.stop.signal));
@@ -66,6 +67,12 @@ export class MailWatcher {
     this.audit.mailImap(this.account.host,this.account.port,mailPrivacy(this.account.privacy),!process.env[credentialEnv(this.account)]);
     return probeMail(this.account,this.makeClient,this.stop.signal.aborted ? this.stop.signal :
       AbortSignal.any([this.stop.signal,AbortSignal.timeout(12_000)]));
+  }
+  auditConnection(credential: string | undefined) {
+    if (credential || !this.reportedMissingCredential) {
+      this.audit.mailImap(this.account.host, this.account.port, mailPrivacy(this.account.privacy), !credential);
+    }
+    this.reportedMissingCredential = !credential;
   }
   async sync() { return Promise.all(this.workers.map(worker => worker.sync())); }
 }
@@ -96,13 +103,14 @@ class MailFolder {
   async sync() {
     if (!process.env[credentialEnv(this.account)] || this.signal.aborted) return this.status();
     this.start();
-    this.backoff?.abort();
+    const interrupted = this.backoff;
+    interrupted?.abort();
     const until = Date.now()+12_000;
     while ((!this.client?.usable || this.phase === 'connecting') && !this.signal.aborted && Date.now() < until) {
-      if (this.phase === 'backoff') return this.status();
-      await delay(100);
+      if (this.phase === 'backoff' && this.backoff !== interrupted) return this.status();
+      await delay(100, undefined, { signal: this.signal }).catch(() => {});
     }
-    if (this.client?.usable && this.phase !== 'connecting') await this.request().catch(() => {});
+    if (!this.signal.aborted && this.client?.usable && this.phase !== 'connecting') await this.request().catch(() => {});
     return this.status();
   }
 
@@ -142,7 +150,7 @@ class MailFolder {
       this.phase = 'connecting';
       const account = this.account;
       const credential = process.env[credentialEnv(account)];
-      this.watch.audit.mailImap(account.host,account.port,mailPrivacy(account.privacy),!credential);
+      this.watch.auditConnection(credential);
       if (!credential) {
         this.phase = 'error';
         this.recordError('缺少环境变量 ' + credentialEnv(account));
@@ -164,8 +172,8 @@ class MailFolder {
           this.error = undefined;
           await this.request();
           wait = 1_000;
-          poll = setInterval(() => void this.request().catch(() => {}),account.poll_fallback_minutes * 60_000);
-          heartbeat = setInterval(() => void client.noop().catch(close),240_000);
+          poll = setInterval(() => void this.request().catch(() => {}),account.poll_fallback_minutes * 60_000).unref();
+          heartbeat = setInterval(() => void client.noop().catch(close),240_000).unref();
           await closed;
           if (!this.signal.aborted && !this.error) this.recordError('IMAP 连接已断开');
         } catch {
@@ -203,22 +211,35 @@ class MailFolder {
     const write = (uid: number, error: string | null = null) => db.prepare(`INSERT INTO mail_watermarks VALUES(?,?,?,?,?,?)
       ON CONFLICT(account_id,folder) DO UPDATE SET last_uid=excluded.last_uid,uidvalidity=excluded.uidvalidity,
       last_sync_at=excluded.last_sync_at,last_error=excluded.last_error`).run(account.id,this.folder,validity,uid,Date.now(),error);
+    let scanned = 0;
+    let ingestError: string | null = null;
     if (!previous || reset) {
       write(upper,reset ? 'UIDVALIDITY 变化，已重置水位' : null);
     } else if (upper > previous.last_uid) {
-      const batch = await client.fetchAll((previous.last_uid+1) + ':' + upper,
-        { uid:true,envelope:true,internalDate:true,bodyStructure:true,headers:['list-unsubscribe'] },{ uid:true });
-      batch.sort((a,b) => a.uid-b.uid);
-      for (const item of batch) {
+      const batchSize = 50;
+      for (let first = previous.last_uid + 1; first <= upper; first += batchSize) {
         this.signal.throwIfAborted();
-        if (item.uid <= previous.last_uid || item.uid > upper) continue;
-        await this.ingest(client,item,validity);
-        write(item.uid);
+        const last = Math.min(first + batchSize - 1, upper);
+        const batch = await client.fetchAll(first + ':' + last,
+          { uid:true,envelope:true,internalDate:true,bodyStructure:true,headers:['list-unsubscribe'] },{ uid:true });
+        batch.sort((a,b) => a.uid-b.uid);
+        for (const item of batch) {
+          this.signal.throwIfAborted();
+          if (item.uid < first || item.uid > last) continue;
+          scanned++;
+          try { await this.ingest(client,item,validity); }
+          catch (error) {
+            if (this.signal.aborted || !client.usable || (error as NodeJS.ErrnoException | undefined)?.code?.startsWith('SQLITE_')) throw error;
+            ingestError = '邮件 UID ' + item.uid + ' 无法解析或生成摘要，已跳过';
+          }
+          write(item.uid, ingestError);
+        }
+        write(last, ingestError);
       }
-      write(upper);
-      await this.flush(batch.length);
-    } else write(previous.last_uid);
-    await this.flush(0);
+    } else {
+      write(previous.last_uid, previous.last_error);
+    }
+    await this.flush(scanned);
   }
 
   private async ingest(client: MailClient, item: FetchMessageObject, validity: string) {
@@ -248,7 +269,7 @@ class MailFolder {
     db.prepare(`INSERT OR IGNORE INTO mail_events(id,account_id,folder,uid,uidvalidity,message_id,from_addr,subject,received_at,
       privacy_level,is_valuable,urgency,category,title,summary_json,action_items_json,created_at)
       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(randomUUID(),account.id,this.folder,item.uid,validity,mailId,summary.from,
-      summary.subject,Number.isFinite(received) ? received : Date.now(),account.privacy,Number(summary.is_valuable),
+      summary.subject,Number.isFinite(received) ? received : Date.now(),summary.privacy_level,Number(summary.is_valuable),
       summary.urgency,summary.category,summary.title,JSON.stringify(summary.summary),JSON.stringify(summary.action_items),Date.now());
   }
 

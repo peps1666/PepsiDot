@@ -5,12 +5,12 @@ import type { Ticket, ToolCall } from '../shared/protocol.js';
 export const APPROVAL_WINDOW_MS = 15 * 60 * 1000;
 
 function canonical(value: unknown): string {
-  if (Array.isArray(value)) return '[' + value.map(canonical).join(',') + ']';
+  if (Array.isArray(value)) return '[' + Array.from(value, canonical).join(',') + ']';
   if (value !== null && typeof value === 'object') {
-    return '{' + Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
+    return '{' + Object.entries(value).filter(([, item]) => item !== undefined).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
       .map(([key, item]) => JSON.stringify(key) + ':' + canonical(item)).join(',') + '}';
   }
-  return JSON.stringify(value);
+  return JSON.stringify(value) ?? 'null';
 }
 
 export function payloadHash(name: string, value: unknown) {
@@ -36,6 +36,13 @@ export class ApprovalHub {
   }
 
   wait(id: string, signal: AbortSignal): Promise<void> {
+    if (!this.store.db.open) return Promise.resolve();
+    const ticket = this.store.ticket(id);
+    if (!ticket?.items.some(item => item.status === 'PENDING')) return Promise.resolve();
+    if (ticket.expiresAt <= Date.now()) {
+      this.expire(id);
+      return Promise.resolve();
+    }
     return new Promise(resolve => {
       const complete = () => {
         clearTimeout(timer);
@@ -44,11 +51,16 @@ export class ApprovalHub {
         resolve();
       };
       const cancel = () => {
-        this.store.db.prepare("UPDATE approval_items SET status = 'DENIED' WHERE ticket = ? AND status = 'PENDING'").run(id);
-        complete();
+        try {
+          if (this.store.db.open) this.store.db.prepare(
+            "UPDATE approval_items SET status = 'DENIED' WHERE ticket = ? AND status = 'PENDING'",
+          ).run(id);
+        } finally { complete(); }
       };
-      const timer = setTimeout(() => { this.expire(id); complete(); },
-        Math.max(0, (this.store.ticket(id)?.expiresAt ?? Date.now()) - Date.now()));
+      const timer = setTimeout(() => {
+        try { if (this.store.db.open) this.expire(id); }
+        finally { complete(); }
+      }, Math.max(0, ticket.expiresAt - Date.now())).unref();
       this.waiting.set(id, complete);
       if (signal.aborted) cancel();
       else signal.addEventListener('abort', cancel, { once: true });
