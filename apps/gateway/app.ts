@@ -16,15 +16,18 @@ import type { BudgetLedger } from '../../packages/router/budget.js';
 import { profileNames, type Config } from '../../packages/shared/config.js';
 import { version, type BackgroundTurn, type Event, type Ticket } from '../../packages/shared/protocol.js';
 import type { ApprovalHub } from '../../packages/tools/approval.js';
+import type { Skills } from '../../packages/tools/skills.js';
 import { atomicWrite, type Workspace, type WorkspaceMutationJournal } from '../../packages/tools/workspace.js';
 import type { SessionLane } from './lane.js';
 import { HttpError, readJson } from './http-error.js';
 import { registerApps } from './connected-apps.js';
 import { registerSessions } from './sessions.js';
 import { registerSchedule } from './schedule-routes.js';
+import { registerSkills } from './skills-routes.js';
 import type { Scheduler } from './scheduler/scheduler.js';
 import { receiveWebhook } from './scheduler/webhook.js';
 import { profileText, queryText, uuid } from './validation.js';
+import { inboxPath, registerWorkspace } from './workspace-routes.js';
 
 const assetRoot = fileURLToPath(new URL('../../../apps/web/dist', import.meta.url));
 
@@ -43,8 +46,10 @@ export type AppDependencies<State extends object> = {
   enqueue: (session: string, text: string, strict: boolean, origin?: (event: Event) => void, requestId?: string,
     background?: BackgroundTurn, dropped?: () => void, retry?: boolean) => void;
   consolidate: Consolidator;
+  offlineSignal: AbortSignal;
   extractor?: FactExtractor;
   memories: Memories;
+  skills: Skills;
   journal: WorkspaceMutationJournal;
   profile: (name: typeof profileNames[number]) => string;
   home: string;
@@ -55,7 +60,7 @@ export type AppDependencies<State extends object> = {
 
 export function createApp<State extends object>({
   approval, publishTicket, publish, registry, vaults, scheduler, ledger, store, state, lane, clients, enqueue,
-  consolidate, extractor, memories, journal, profile, home, workspace, config, options,
+  consolidate, offlineSignal, extractor, memories, skills, journal, profile, home, workspace, config, options,
 }: AppDependencies<State>) {
   const app = new Hono();
   app.use('*', async (c, next) => {
@@ -80,7 +85,11 @@ export function createApp<State extends object>({
     }
     await next();
   });
-  app.use('/api/*', bodyLimit({ maxSize: 128_000 }));
+  const apiBodyLimit = bodyLimit({ maxSize: 128_000, onError: c => c.json({ error: '请求正文过大' }, 413) });
+  app.use('/api/*', (c, next) => {
+    if (c.req.method === 'POST' && c.req.path === inboxPath) return next();
+    return apiBodyLimit(c, next);
+  });
   app.onError((error, c) => {
     if (error instanceof HttpError) return c.json({ error: error.message }, error.status);
     if (error instanceof z.ZodError) return c.json({ error: '请求参数不符合约定' }, 400);
@@ -91,6 +100,8 @@ export function createApp<State extends object>({
   app.get('/api/health', c => c.json({ service: 'PepsiDot', pid:process.pid, version, workspace: workspace.root }));
   registerApps(app, registry, vaults);
   registerSchedule(app, scheduler);
+  registerSkills(app, skills);
+  registerWorkspace(app, workspace);
   app.get('/api/budget', c => c.json(ledger.report()));
   app.get('/api/traces', c => c.json(store.db.prepare(`SELECT turn_id,session,privacy,slot,total_usd,duration_ms,created_at
     FROM turn_traces ORDER BY created_at DESC LIMIT 500`).all()));
@@ -134,12 +145,18 @@ export function createApp<State extends object>({
     return c.json(ticket);
   });
   app.get('/api/consolidation', c => c.json(consolidate.list()));
+  app.post('/api/consolidation/run', async c => {
+    if (consolidate.running) throw new HttpError(409, '记忆整理正在进行中');
+    await consolidate.run(AbortSignal.any([offlineSignal, AbortSignal.timeout(5 * 60_000)]));
+    return c.json({ runs: consolidate.list() });
+  });
   app.post('/api/consolidation/:id/restore', c => {
     const restored = consolidate.restore(uuid.parse(c.req.param('id')));
     if (restored) extractor?.wake();
     return c.json({ restored },restored ? 200 : 409);
   });
   app.get('/api/memories', c => c.json(memories.list(queryText.parse(c.req.query('q')))));
+  app.get('/api/memories/stats', c => c.json(memories.stats()));
   app.post('/api/memories', async c => {
     const memory = memories.save(memoryDraft.parse(await readJson(c.req)));
     extractor?.wake();
@@ -154,7 +171,9 @@ export function createApp<State extends object>({
     return c.json(memory);
   });
   app.delete('/api/memories/:id', c => {
-    memories.archive(uuid.parse(c.req.param('id')));
+    const id = uuid.parse(c.req.param('id'));
+    if (!memories.get(id)) throw new HttpError(404, '记忆不存在');
+    memories.archive(id);
     return c.json({ archived: true });
   });
   app.post('/api/mutations/:id/undo', c => {

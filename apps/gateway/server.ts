@@ -216,7 +216,7 @@ function assemble(
   };
   const app = createApp({
     approval, publishTicket, publish, registry, vaults, scheduler, ledger, store, state, lane, clients, enqueue,
-    consolidate, extractor, memories, journal, profile, home, workspace, config, options,
+    consolidate, offlineSignal: offline.signal, extractor, memories, skills, journal, profile, home, workspace, config, options,
   });
   return { app, state, lane, clients, store, home, memories, approval, scheduler, ledger, vaults, consolidate, registry,
     startServices: () => { channels.start(); extractor?.start(); vaults.start(); scheduler.start(); registry.start(); },
