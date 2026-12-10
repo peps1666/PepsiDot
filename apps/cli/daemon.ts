@@ -2,6 +2,7 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
 import { dirname, join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { health } from './maintenance.js';
 
 const label = 'ai.pepsidot.gateway';
@@ -25,6 +26,7 @@ export function startupPidFile(home: string) {
 }
 
 function writeHiddenLauncher(file: string, args: string[]) {
+  if (args.some(arg => /[\r\n]/.test(arg))) throw new Error('启动器参数不得包含换行');
   const commandLine = args.map(windowsArgument).join(' ').replaceAll('"','""');
   mkdirSync(dirname(file), { recursive:true });
   writeFileSync(file,'\uFEFFSet shell = CreateObject("WScript.Shell")\r\nWScript.Quit shell.Run("' +
@@ -46,14 +48,27 @@ function accessDenied(error: unknown) {
 async function uninstallStartup(file:string, home:string, port:number) {
   const pidPath = startupPidFile(home);
   unlinkSync(file);
-  if (existsSync(pidPath)) {
+  try {
     const pid = Number(readFileSync(pidPath,'utf8'));
-    const running = await health(port);
-    if (running?.pid === pid) {
-      try { process.kill(pid); }
-      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error; }
+    if ((await health(port))?.pid === pid) {
+      process.kill(pid);
+      const deadline = Date.now() + 2000;
+      while (true) {
+        try { process.kill(pid, 0); }
+        catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ESRCH') break;
+          throw error;
+        }
+        if (Date.now() >= deadline) throw new Error('旧网关尚未退出');
+        await delay(100);
+      }
     }
-    unlinkSync(pidPath);
+  } catch (error) {
+    if (!['ENOENT', 'ESRCH'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
+  }
+  try { unlinkSync(pidPath); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
   }
   return 'Windows 当前用户启动项已卸载';
 }
@@ -115,7 +130,7 @@ export async function daemon(action: string, entry: string, home: string, port: 
     const service = domain+'/'+label;
     if (action === 'status') return command('launchctl',['print',service]);
     if (action === 'uninstall') {
-      command('launchctl',['bootout',service]);
+      try { command('launchctl',['bootout',service]); } catch (error) { console.error(String(error)); }
       rmSync(file,{force:true});
       return 'launchd 服务已卸载';
     }
@@ -150,7 +165,7 @@ WantedBy=default.target
       command('systemctl',['--user','enable','--now',unit]);
       return 'systemd 用户服务已注册';
     }
-    command('systemctl',['--user','disable','--now',unit]);
+    try { command('systemctl',['--user','disable','--now',unit]); } catch (error) { console.error(String(error)); }
     rmSync(file,{force:true});
     command('systemctl',['--user','daemon-reload']);
     return 'systemd 用户服务已卸载';

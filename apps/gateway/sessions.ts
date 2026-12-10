@@ -1,0 +1,90 @@
+import { randomUUID } from 'node:crypto';
+import type { Hono } from 'hono';
+import { z } from 'zod';
+import { privateSession } from '../../packages/channels/hub.js';
+import type { AppDependencies } from './app.js';
+import { readJson } from './http-error.js';
+import { message, queryText, sessionName, uuid } from './validation.js';
+
+export function registerSessions<State extends object>(app: Hono, {
+  store, state, lane, clients, enqueue,
+}: Pick<AppDependencies<State>, 'store' | 'state' | 'lane' | 'clients' | 'enqueue'>) {
+  store.sessions.create('main');
+  app.get('/api/sessions', c => c.json(store.sessions.list(
+    z.enum(['user','system','all']).default('user').parse(c.req.query('kind')),
+    queryText.parse(c.req.query('q')), c.req.query('archived') === '1')));
+  app.post('/api/sessions', async c => {
+    const { id: named, title, privacy_mode } = z.strictObject({
+      id: sessionName.optional(), title: z.string().trim().min(1).max(100).optional(),
+      privacy_mode: z.enum(['PUBLIC','STRICT_LOCAL']).default('PUBLIC'),
+    }).parse(await readJson(c.req));
+    const id = named ?? 'chat-' + randomUUID().slice(0, 12);
+    if (store.sessions.get(id)) return c.json({ error: '会话已存在' }, 409);
+    return c.json(store.sessions.create(id, title, privateSession(id) ? 'STRICT_LOCAL' : privacy_mode), 201);
+  });
+  app.patch('/api/sessions/:session', async c => {
+    const id = sessionName.parse(c.req.param('session'));
+    const patch = z.strictObject({
+      title: z.string().trim().min(1).max(100).optional(), pinned: z.boolean().optional(),
+      archived: z.boolean().optional(), draft_text: z.string().max(24_000).optional(),
+    }).parse(await readJson(c.req));
+    const updated = store.sessions.patch(id, { ...patch,
+      pinned: patch.pinned === undefined ? undefined : Number(patch.pinned),
+      archived: patch.archived === undefined ? undefined : Number(patch.archived) });
+    return updated ? c.json(updated) : c.json({ error: '会话不存在' }, 404);
+  });
+  app.delete('/api/sessions/:session', c => {
+    const id = sessionName.parse(c.req.param('session'));
+    if (c.req.query('purge') === '1') {
+      if (lane.busy(id)) return c.json({ error: '请等待当前会话完成' }, 409);
+      store.sessions.purge(id);
+      if (id === 'main') store.sessions.create(id);
+      for (const [socket,session] of clients) if (session === id) socket.close();
+    } else store.sessions.patch(id, { archived: 1 });
+    return c.json({ deleted: true });
+  });
+  app.get('/api/sessions/:session/history', c => {
+    const id = sessionName.parse(c.req.param('session'));
+    const before = z.coerce.number().int().positive().default(Number.MAX_SAFE_INTEGER).parse(c.req.query('beforeSeq'));
+    const limit = z.coerce.number().int().min(1).max(100).default(50).parse(c.req.query('limit'));
+    return c.json(state(id, '', limit, before));
+  });
+  app.get('/api/sessions/:session/metadata', c => {
+    const session = store.sessions.get(sessionName.parse(c.req.param('session')));
+    return session ? c.json(session) : c.json({ error:'会话不存在' },404);
+  });
+  app.get('/api/sessions/:session/outline', c => c.json(store.sessions.outline(sessionName.parse(c.req.param('session')))));
+  app.post('/api/sessions/:session/retry', async c => {
+    const id = sessionName.parse(c.req.param('session'));
+    const { turn } = z.object({ turn: uuid }).parse(await readJson(c.req));
+    const input = store.sessions.retryInput(id, turn);
+    if (!input || lane.busy(id)) return c.json({ error: '当前轮次无法继续' }, 409);
+    enqueue(id, input.text, input.privacy === 'STRICT_LOCAL', undefined, undefined, undefined, undefined, true);
+    return c.json({ accepted: true }, 202);
+  });
+  app.get('/api/sessions/:session', c => c.json(state(sessionName.parse(c.req.param('session')), queryText.parse(c.req.query('q')))));
+  app.get('/api/sessions/:session/transcript', c => {
+    const session = sessionName.parse(c.req.param('session'));
+    const transcript = store.transcript(session, queryText.parse(c.req.query('q')));
+    c.header('Content-Type', 'application/x-ndjson; charset=utf-8');
+    c.header('Content-Disposition', `attachment; filename="${session.replaceAll(':','-')}.jsonl"`);
+    return c.body(transcript.map(row => JSON.stringify(row) + '\n').join(''));
+  });
+  app.post('/api/sessions/:session/chat', async c => {
+    const session = sessionName.parse(c.req.param('session'));
+    const { text, strict, requestId } = message.parse(await readJson(c.req));
+    if (!store.sessions.get(session)) store.sessions.create(session, undefined, privateSession(session) ? 'STRICT_LOCAL' : 'PUBLIC');
+    if (/^(?:停|停止|取消|\/stop)$/i.test(text)) lane.cancel(session);
+    else enqueue(session, text, strict, undefined, requestId);
+    return c.json({ accepted: true }, 202);
+  });
+  app.post('/api/sessions/:session/cancel', c => {
+    lane.cancel(sessionName.parse(c.req.param('session')));
+    return c.json({ accepted: true });
+  });
+  app.post('/api/sessions/:session/steer', async c => {
+    const { text, strict } = message.parse(await readJson(c.req));
+    lane.steer(sessionName.parse(c.req.param('session')), strict ? `---\nprivacy: strict_local\n---\n${text}` : text);
+    return c.json({ accepted: true });
+  });
+}

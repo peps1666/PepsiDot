@@ -1,7 +1,7 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes, scryptSync } from 'node:crypto';
-import { createReadStream, createWriteStream } from 'node:fs';
-import { appendFile, copyFile, lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rename, rm, rmdir, writeFile } from 'node:fs/promises';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { constants, createReadStream, createWriteStream } from 'node:fs';
+import { appendFile, chmod, copyFile, lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rename, rm, rmdir, writeFile } from 'node:fs/promises';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import Database from 'better-sqlite3';
 import { load } from 'sqlite-vec';
@@ -9,9 +9,12 @@ import * as tar from 'tar';
 import { parse, stringify } from 'yaml';
 import { z } from 'zod';
 import { configSchema, type Config } from '../../packages/shared/config.js';
+import { version } from '../../packages/shared/protocol.js';
 
-export const version = '1.1.0';
+export { version };
 const schemaVersion = 5;
+const maxArchiveEntries = 100_000;
+const maxArchiveBytes = 10 * 1024 ** 3;
 const magic = Buffer.from('PEPSIDOT1\0');
 const portable = ['config.yaml','SOUL.md','USER.md','HEARTBEAT.md','skills','workspace',
   'data/snapshots','data/trash','data/transcripts'];
@@ -132,7 +135,7 @@ export async function exportBackup(home: string, destination: string, password?:
   const scratch = await mkdtemp(join(dirname(output),'.pepsidot-export-'));
   try {
     const root = await realpath(home);
-    const raw = parse(await readFile(join(root,'config.yaml'),'utf8'));
+    const raw = parse(await readFile(join(root,'config.yaml'),'utf8')) ?? {};
     const config = configSchema.parse(raw);
     const files = join(scratch,'files');
     const snapshot = join(files,database);
@@ -147,6 +150,7 @@ export async function exportBackup(home: string, destination: string, password?:
     const workspace = resolve(root,config.workspace);
     const excluded = await Promise.all(config.vaults.map(async vault =>
       await realpath(vault.path).catch(()=>vault.path)));
+    excluded.push(await realpath(scratch), join(await realpath(dirname(output)), basename(output)));
     for (const path of portable) {
       if (path === 'config.yaml') continue;
       const source = path === 'workspace' ? workspace : join(root,path);
@@ -164,8 +168,9 @@ export async function exportBackup(home: string, destination: string, password?:
     await tar.c({cwd:files,gzip:true,file:archive,portable:true},await readdir(files));
     const finished = join(scratch,'backup');
     await pack(archive,finished,password);
+    await chmod(finished, 0o600);
     try {
-      await copyFile(finished,output,1);
+      await copyFile(finished,output,constants.COPYFILE_EXCL);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw new Error('目标备份已存在');
       throw error;
@@ -190,16 +195,24 @@ export async function restoreBackup(home: string, archive: string, password?: st
     const files = join(scratch,'files');
     await mkdir(files,{mode:0o700});
     const source = await unpack(resolve(archive),join(scratch,'archive.tgz'),password);
-    await tar.x({cwd:files,file:source,strict:true,filter:(path,entry)=>{
-      if (!('type' in entry)) throw new Error('备份含无效文件项');
+    const archiveStream = createReadStream(source);
+    const rejectEntry = (message: string) => { archiveStream.destroy(new Error(message)); return false; };
+    let count = 0;
+    let bytes = 0;
+    await pipeline(archiveStream, tar.x({cwd:files,strict:true,chmod:false,filter:(path,entry)=>{
+      if (!('type' in entry)) return rejectEntry('备份含无效文件项');
+      count++;
+      bytes += entry.size;
+      if (count > maxArchiveEntries || bytes > maxArchiveBytes) return rejectEntry('备份解压超出数量或大小限制');
       const name = path.replace(/\/$/,'');
       const allowed = [...portable,database,manifestName].some(root => name === root || name.startsWith(root+'/'));
-      if (name !== 'data' && !allowed || /[:\\]|(?:^|\/)\.\.(?:\/|$)/.test(name) ||
+      if (name !== 'data' && !allowed || name.startsWith('/') || /[:\\]|(?:^|\/)\.\.(?:\/|$)/.test(name) ||
         !['Directory','File','OldFile'].includes(entry.type) || name === 'data' && entry.type !== 'Directory') {
-        throw new Error('备份含非法路径或文件类型');
+        return rejectEntry('备份含非法路径或文件类型');
       }
+      entry.mode = entry.type === 'Directory' ? 0o700 : 0o600;
       return true;
-    }});
+    }}));
     const manifest = manifestSchema.parse(JSON.parse(await readFile(join(files,manifestName),'utf8')));
     const actual = await checksums(files);
     if (Object.keys(actual).length !== Object.keys(manifest.checksums).length ||
@@ -214,10 +227,11 @@ export async function restoreBackup(home: string, archive: string, password?: st
         db.pragma('quick_check',{simple:true}) !== 'ok') throw new Error('SQLite 快照校验失败');
     } finally { db.close(); }
     const configPath = join(files,'config.yaml');
-    const raw = parse(await readFile(configPath,'utf8'));
+    const raw = parse(await readFile(configPath,'utf8')) ?? {};
     const config = configSchema.parse(raw);
     const priorWorkspace = config.workspace === 'workspace' ? undefined : config.workspace;
     if (priorWorkspace) await writeFile(configPath,stringify({...raw,workspace:'workspace'}));
+    await chmod(configPath, 0o600);
     await rm(join(files,manifestName));
     if (await exists(target)) await rmdir(target);
     await rename(files,target);

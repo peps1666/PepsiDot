@@ -26,13 +26,20 @@ async function chat() {
     const response = await fetch(url + path, {
       method: body ? 'POST' : 'GET', headers: { 'x-pepsidot': '1', 'content-type': 'application/json' },
       body: body ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(10_000),
     });
     if (!response.ok) throw new Error('本地网关拒绝了请求');
   };
   await api('/api/health');
   const socket = new WebSocket(`ws://127.0.0.1:${config.port}/ws?session=main`);
+  socket.on('error', () => socket.terminate());
   await once(socket, 'open');
-  const stop = () => { void api('/api/sessions/main/cancel', {}).catch(() => socket.close()); };
+  const idle = new AbortController();
+  let sending = false;
+  const stop = () => {
+    if (!sending) idle.abort();
+    else void api('/api/sessions/main/cancel', {}).catch(() => socket.terminate());
+  };
   process.on('SIGINT', stop);
   const send = (text: string) => /^(?:停|停止|取消|\/stop)$/i.test(text)
     ? api('/api/sessions/main/cancel', {})
@@ -40,7 +47,10 @@ async function chat() {
     const requestId = randomUUID();
     let turn: string | undefined;
     const receive = (raw: Buffer) => {
-      const event = JSON.parse(raw.toString()) as Event;
+      let event: Event;
+      try { event = JSON.parse(raw.toString()) as Event; }
+      catch { return; }
+      if (!event || typeof event !== 'object') return;
       if (event.type === 'start' && event.requestId === requestId) turn = event.turn;
       if (!turn || event.turn !== turn) return;
       if (event.type === 'delta') process.stdout.write(event.text);
@@ -66,16 +76,24 @@ async function chat() {
     socket.once('close', disconnected);
     void api('/api/sessions/main/chat', { text, strict, requestId }).catch(error => { clear(); reject(error); });
   });
+  const submit = async (input: string) => {
+    sending = true;
+    try { await send(input); } finally { sending = false; }
+  };
   try {
-    if (text) await send(text);
+    if (text) await submit(text);
     else {
       const reader = createInterface({ input: process.stdin, output: process.stdout });
+      reader.on('SIGINT', stop);
+      reader.once('close', () => idle.abort());
       try {
-        while (true) {
-          const input = (await reader.question('你 › ')).trim();
+        while (!idle.signal.aborted) {
+          const input = (await reader.question('你 › ', { signal: idle.signal })).trim();
           if (input === '/exit') break;
-          if (input) await send(input);
+          if (input) await submit(input);
         }
+      } catch (error) {
+        if (!idle.signal.aborted) throw error;
       } finally { reader.close(); }
     }
   } finally {
@@ -100,8 +118,8 @@ async function worker(home?: string, startup = false) {
       if (process.connected) process.disconnect?.();
     });
   };
-  process.once('SIGINT', stop);
-  process.once('SIGTERM', stop);
+  process.on('SIGINT', stop);
+  process.on('SIGTERM', stop);
   if (process.send) {
     process.once('disconnect', stop);
     process.on('message', message => { if (message === 'stop') stop(); });
@@ -113,12 +131,18 @@ async function worker(home?: string, startup = false) {
 async function supervisedStart() {
   let stopped = false;
   let child: ReturnType<typeof fork> | undefined;
+  let escalation: ReturnType<typeof setTimeout> | undefined;
   const stop = () => {
+    if (stopped) {
+      child?.kill('SIGKILL');
+      return;
+    }
     stopped = true;
     if (child?.connected) child.send('stop', () => {});
+    if (child) escalation = setTimeout(() => child?.kill('SIGKILL'), 8000);
   };
-  process.once('SIGINT', stop);
-  process.once('SIGTERM', stop);
+  process.on('SIGINT', stop);
+  process.on('SIGTERM', stop);
   let failures = 0;
   try {
     while (!stopped) {
@@ -127,6 +151,7 @@ async function supervisedStart() {
       child = fork(fileURLToPath(import.meta.url), ['gateway-worker'], { windowsHide: true });
       child.on('message', message => { if (message === 'ready') ready = true; });
       const [code] = await once(child, 'exit') as [number | null, NodeJS.Signals | null];
+      child = undefined;
       if (stopped || code === 0) break;
       if (!ready) {
         process.exitCode = code ?? 1;
@@ -138,6 +163,7 @@ async function supervisedStart() {
       await delay(250 * 2 ** (failures - 1));
     }
   } finally {
+    clearTimeout(escalation);
     process.off('SIGINT', stop);
     process.off('SIGTERM', stop);
   }
@@ -164,7 +190,8 @@ try {
     } else console.log(await daemon(args[0],fileURLToPath(import.meta.url),home,config.port));
   } else if (action === 'backup') {
     const [operation,archive,...flags] = args;
-    if (!archive || !['export','restore'].includes(operation) || flags.some(flag=>flag!=='--encrypt')) {
+    if (!archive || !['export','restore'].includes(operation) || flags.some(flag=>flag!=='--encrypt') ||
+      operation === 'restore' && (archive === '--encrypt' || flags.length)) {
       throw new Error('用法 pepsidot backup export <archive> [--encrypt] 或 pepsidot backup restore <archive>');
     }
     if (operation === 'export') {

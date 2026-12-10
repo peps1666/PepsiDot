@@ -3,6 +3,7 @@ import { homedir } from 'node:os';
 import { join, posix, resolve, win32 } from 'node:path';
 import { parse } from 'yaml';
 import { z } from 'zod';
+import { privacyLevels, targetChannels } from './protocol.js';
 
 const hostAbsolute = (value: string) => posix.isAbsolute(value) || win32.isAbsolute(value);
 
@@ -48,7 +49,11 @@ const mcpServer = z.object({
   transport: z.enum(['stdio', 'http', 'sse']),
   command: z.string().optional(),
   args: z.array(z.string()).default([]),
-  url: z.url().optional(),
+  url: z.url().refine(value => {
+    const url = URL.parse(value);
+    return !!url && !url.username && !url.password &&
+      !['169.254.169.254', '[::ffff:a9fe:a9fe]', '[fd00:ec2::254]'].includes(url.hostname);
+  }, 'MCP URL 不得包含凭证或指向云元数据端点').optional(),
   timeout_ms: z.number().int().min(100).max(60_000).default(10_000),
   permissions: z.record(z.string(), z.enum(['L0', 'L2', 'L3'])).default({}),
 }).superRefine((entry, context) => {
@@ -74,7 +79,7 @@ const timezone = z.string().refine(value => {
   try { new Intl.DateTimeFormat('en', { timeZone: value }); return true; } catch { return false; }
 }, '时区无效');
 const clock = z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/);
-const target = z.enum(['web', 'all_im', 'feishu', 'telegram']);
+const target = z.enum(targetChannels);
 
 export const mailAccount = z.strictObject({
   id: z.string().regex(/^[a-z0-9][a-z0-9_-]{0,31}$/),
@@ -113,7 +118,7 @@ export const configSchema = z.object({
   vaults: z.array(z.object({
     id: z.string().regex(/^[a-z0-9][a-z0-9_-]{0,39}$/i),
     path: z.string().refine(hostAbsolute, 'Vault 路径需为宿主机绝对路径'),
-    privacy: z.enum(['PUBLIC','STANDARD','SENSITIVE','STRICT_LOCAL']).default('STANDARD'),
+    privacy: z.enum([...privacyLevels, 'STANDARD']).default('STANDARD'),
     include_globs: z.array(z.string().min(1)).default(['**/*.md']),
   })).refine(entries => new Set(entries.map(entry => entry.id.toLowerCase())).size === entries.length, 'Vault ID 必须唯一').default([]),
   ollama: z.object({
@@ -134,12 +139,12 @@ export const configSchema = z.object({
   strict_local_channel_egress: z.enum(['pointer_only','summary_only','allow_full']).default('pointer_only'),
   confirm_strict_local_egress: z.boolean().default(false),
   channels: z.object({
-    telegram: z.object({ token_env: z.string(), owner_id: z.string().regex(/^\d+$/) }).optional(),
-    feishu: z.object({ app_id: z.string(), app_secret_env: z.string(), owner_id: z.string() }).optional(),
+    telegram: z.object({ token_env: keyEnv, owner_id: z.string().regex(/^\d+$/) }).optional(),
+    feishu: z.object({ app_id: z.string(), app_secret_env: keyEnv, owner_id: z.string() }).optional(),
   }).default({}),
   cloud: cloudModel.optional(),
   slots: z.object({ main: slot.optional(), fast: slot.optional(), heartbeat: slot.optional(),
-    private: z.object({ primary: localChoice, fallback: z.array(modelChoice).default([]) }).optional() }).default({}),
+    private: z.object({ primary: localChoice, fallback: z.array(localChoice).default([]) }).optional() }).default({}),
   pricing: z.record(z.string(), z.object({ input_per_1m: z.number().nonnegative(), output_per_1m: z.number().nonnegative(),
     cached_input_per_1m: z.number().nonnegative().optional() })).default({}),
   budget: z.object({
@@ -149,7 +154,7 @@ export const configSchema = z.object({
   }).default({ soft_warn_ratio: 0.8, interactive_reserve_ratio: 0.05, timezone: 'Asia/Shanghai' }),
   dnd: z.object({ start: clock, end: clock, timezone: timezone.default('Asia/Shanghai') }).optional(),
   heartbeat: z.object({ interval_minutes: z.number().int().min(5).max(59), target_channel: target.default('all_im') }).optional(),
-  webhooks: z.record(z.string(), z.object({ secret_env: z.string(), prompt: z.string().min(1),
+  webhooks: z.record(z.string(), z.object({ secret_env: keyEnv, prompt: z.string().min(1),
     target_channel: target.default('all_im') })).default({}),
   mcp: z.array(mcpServer).default([]),
   commands: z.record(z.string().regex(/^[\w-]+$/), z.object({
@@ -191,8 +196,8 @@ export function loadConfig(home = configHome()) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
     }
   }
-  const config = configSchema.parse(parse(readFileSync(join(home, 'config.yaml'), 'utf8')));
+  const config = configSchema.parse(parse(readFileSync(join(home, 'config.yaml'), 'utf8')) ?? {});
   const workspace = resolve(home, config.workspace);
-  mkdirSync(workspace, { recursive: true });
+  mkdirSync(workspace, { recursive: true, mode: 0o700 });
   return { home, workspace, config };
 }

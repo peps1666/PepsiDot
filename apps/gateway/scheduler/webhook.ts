@@ -23,6 +23,13 @@ export function receiveWebhook(store: Store, scheduler: Scheduler, config: Confi
   try { event = eventSchema.parse(JSON.parse(body.toString('utf8'))).event_id; }
   catch { return { status: 400 as const, accepted: false }; }
   const inserted = store.db.prepare('INSERT OR IGNORE INTO webhook_events VALUES (?,?,?)').run(id,event,now).changes;
-  if (inserted) scheduler.webhook(id, hook.prompt + '\n' + externalContent(body.toString('utf8')), hook.target_channel);
+  if (inserted) {
+    try {
+      scheduler.webhook(id, hook.prompt + '\n' + externalContent(body.toString('utf8')), hook.target_channel);
+    } catch (error) {
+      store.db.prepare('DELETE FROM webhook_events WHERE hook_id=? AND event_id=?').run(id, event);
+      throw error;
+    }
+  }
   return { status: 202 as const, accepted: true, duplicate: !inserted };
 }

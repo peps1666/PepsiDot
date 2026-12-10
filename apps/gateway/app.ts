@@ -1,0 +1,167 @@
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { Hono } from 'hono';
+import { serveStatic } from '@hono/node-server/serve-static';
+import { bodyLimit } from 'hono/body-limit';
+import type { WebSocket } from 'ws';
+import { z } from 'zod';
+import type { ConnectorRegistry } from '../../packages/connectors/registry.js';
+import type { Consolidator } from '../../packages/memory/consolidation.js';
+import type { FactExtractor } from '../../packages/memory/extractor.js';
+import { memoryDraft, type Memories } from '../../packages/memory/memories.js';
+import type { Store } from '../../packages/memory/store.js';
+import type { BudgetLedger } from '../../packages/router/budget.js';
+import { profileNames, type Config } from '../../packages/shared/config.js';
+import { version, type BackgroundTurn, type Event, type Ticket } from '../../packages/shared/protocol.js';
+import type { ApprovalHub } from '../../packages/tools/approval.js';
+import { atomicWrite, type Workspace, type WorkspaceMutationJournal } from '../../packages/tools/workspace.js';
+import type { SessionLane } from './lane.js';
+import { HttpError, readJson } from './http-error.js';
+import { registerApps } from './connected-apps.js';
+import { registerSessions } from './sessions.js';
+import { registerSchedule } from './schedule-routes.js';
+import type { Scheduler } from './scheduler/scheduler.js';
+import { receiveWebhook } from './scheduler/webhook.js';
+import { profileText, queryText, uuid } from './validation.js';
+
+const assetRoot = fileURLToPath(new URL('../../../apps/web/dist', import.meta.url));
+
+export type AppDependencies<State extends object> = {
+  approval: ApprovalHub;
+  publishTicket: (ticket: Ticket) => void;
+  registry: ConnectorRegistry;
+  scheduler: Scheduler;
+  ledger: BudgetLedger;
+  store: Store;
+  state: (session: string, query?: string, limit?: number, before?: number) => State;
+  lane: SessionLane;
+  clients: Map<WebSocket, string>;
+  enqueue: (session: string, text: string, strict: boolean, origin?: (event: Event) => void, requestId?: string,
+    background?: BackgroundTurn, dropped?: () => void, retry?: boolean) => void;
+  consolidate: Consolidator;
+  extractor?: FactExtractor;
+  memories: Memories;
+  journal: WorkspaceMutationJournal;
+  profile: (name: typeof profileNames[number]) => string;
+  home: string;
+  workspace: Workspace;
+  config: Config;
+  options: { now?: () => number; assetRoot?: string };
+};
+
+export function createApp<State extends object>({
+  approval, publishTicket, registry, scheduler, ledger, store, state, lane, clients, enqueue,
+  consolidate, extractor, memories, journal, profile, home, workspace, config, options,
+}: AppDependencies<State>) {
+  const app = new Hono();
+  app.use('*', async (c, next) => {
+    c.header('Cache-Control', 'no-store');
+    c.header('X-Content-Type-Options', 'nosniff');
+    c.header('Content-Security-Policy', "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'");
+    await next();
+  });
+  app.post('/webhooks/:hookId', bodyLimit({ maxSize: 128_000 }), async c => {
+    const result = receiveWebhook(store, scheduler, config, c.req.param('hookId'), c.req.header('x-pepsidot-timestamp') ?? '',
+      c.req.header('x-pepsidot-signature') ?? '', Buffer.from(await c.req.arrayBuffer()), options.now?.());
+    return c.json({ accepted: result.accepted, duplicate: 'duplicate' in result && result.duplicate }, result.status);
+  });
+  app.use('*', async (c, next) => {
+    const host = c.req.header('host') ?? '';
+    const origin = c.req.header('origin');
+    if (!/^127\.0\.0\.1(?::\d+)?$/.test(host) || (origin && origin !== `http://${host}`)) {
+      return c.json({ error: '仅允许同源的本地连接' }, 403);
+    }
+    if (c.req.path.startsWith('/api/') && c.req.method !== 'GET' && c.req.header('x-pepsidot') !== '1') {
+      return c.json({ error: '缺少本地请求凭据' }, 403);
+    }
+    await next();
+  });
+  app.use('/api/*', bodyLimit({ maxSize: 128_000 }));
+  app.onError((error, c) => {
+    if (error instanceof HttpError) return c.json({ error: error.message }, error.status);
+    if (error instanceof z.ZodError) return c.json({ error: '请求参数不符合约定' }, 400);
+    console.error('PepsiDot 请求处理失败', error);
+    return c.json({ error: '服务器内部错误' }, 500);
+  });
+
+  app.get('/api/health', c => c.json({ service: 'PepsiDot', pid:process.pid, version, workspace: workspace.root }));
+  registerApps(app, registry);
+  registerSchedule(app, scheduler);
+  app.get('/api/budget', c => c.json(ledger.report()));
+  app.get('/api/traces', c => c.json(store.db.prepare(`SELECT turn_id,session,privacy,slot,total_usd,duration_ms,created_at
+    FROM turn_traces ORDER BY created_at DESC LIMIT 500`).all()));
+  app.get('/api/traces/:turn', c => {
+    const row = store.db.prepare<[string], { prompt_snapshot_json: string; tool_steps_json: string; recalled_memory_ids_json: string }>(
+      'SELECT * FROM turn_traces WHERE turn_id=?',
+    ).get(uuid.parse(c.req.param('turn')));
+    if (!row) return c.json({ error: '找不到 Trace' }, 404);
+    const { prompt_snapshot_json, tool_steps_json,recalled_memory_ids_json, ...summary } = row;
+    return c.json({ ...summary, prompts: JSON.parse(prompt_snapshot_json), steps: JSON.parse(tool_steps_json),
+      memories: JSON.parse(recalled_memory_ids_json) });
+  });
+  registerSessions(app, { store, state, lane, clients, enqueue });
+  app.post('/api/approvals/:id', async c => {
+    const id = uuid.parse(c.req.param('id'));
+    const selected = z.strictObject({ selected: z.record(uuid, z.string().regex(/^[a-f0-9]{64}$/)) }).parse(await readJson(c.req));
+    if (!store.ticket(id)) throw new HttpError(404, '审批单不存在');
+    let ticket;
+    try { ticket = approval.decide(id, selected.selected); }
+    catch (error) {
+      if (error instanceof Error && error.message === '审批参数已变化，请重新发起审批') throw new HttpError(400, error.message);
+      throw error;
+    }
+    publishTicket(ticket);
+    return c.json(ticket);
+  });
+  app.post('/api/approvals/items/:itemId/resolve', async c => {
+    const { status } = z.object({ status: z.enum(['DONE', 'FAILED']) }).parse(await readJson(c.req));
+    const itemId = uuid.parse(c.req.param('itemId'));
+    if (!store.db.prepare('SELECT 1 FROM approval_items WHERE id=?').get(itemId)) throw new HttpError(404, '审批项不存在');
+    const ticket = approval.resolve(itemId, status);
+    publishTicket(ticket);
+    return c.json(ticket);
+  });
+  app.get('/api/consolidation', c => c.json(consolidate.list()));
+  app.post('/api/consolidation/:id/restore', c => {
+    const restored = consolidate.restore(uuid.parse(c.req.param('id')));
+    if (restored) extractor?.wake();
+    return c.json({ restored },restored ? 200 : 409);
+  });
+  app.get('/api/memories', c => c.json(memories.list(queryText.parse(c.req.query('q')))));
+  app.post('/api/memories', async c => {
+    const memory = memories.save(memoryDraft.parse(await readJson(c.req)));
+    extractor?.wake();
+    return c.json(memory, 201);
+  });
+  app.put('/api/memories/:id', async c => {
+    const id = uuid.parse(c.req.param('id'));
+    const draft = memoryDraft.parse(await readJson(c.req));
+    if (!memories.get(id)) throw new HttpError(404, '记忆不存在');
+    const memory = memories.save(draft, { id });
+    extractor?.wake();
+    return c.json(memory);
+  });
+  app.delete('/api/memories/:id', c => {
+    memories.archive(uuid.parse(c.req.param('id')));
+    return c.json({ archived: true });
+  });
+  app.post('/api/mutations/:id/undo', c => {
+    const id = uuid.parse(c.req.param('id'));
+    const mutation = store.mutation(id);
+    if (!mutation) throw new HttpError(404, '改动不存在');
+    if (mutation.status !== 'applied') throw new HttpError(409, '该改动无法撤销');
+    const result = journal.undo(id);
+    return c.json(result, 'conflict' in result ? 409 : 200);
+  });
+  app.get('/api/profiles', c => c.json(Object.fromEntries(profileNames.map(name => [name, profile(name)]))));
+  app.put('/api/profiles/:name', async c => {
+    const name = z.enum(profileNames).parse(c.req.param('name'));
+    const { text } = profileText.parse(await readJson(c.req));
+    atomicWrite(join(home, name), text);
+    return c.json({ saved: true });
+  });
+  const webRoot = resolve(options.assetRoot ?? assetRoot);
+  app.use('*', serveStatic({ root: webRoot }));
+  app.notFound(c => c.json({ error: '未找到资源。请先执行 pnpm build。' }, 404));
+  return app;
+}

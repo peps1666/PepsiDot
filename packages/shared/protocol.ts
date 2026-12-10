@@ -1,3 +1,7 @@
+export const version = '1.1.0';
+export const privacyLevels = ['PUBLIC', 'SENSITIVE', 'STRICT_LOCAL'] as const;
+export const targetChannels = ['web', 'all_im', 'feishu', 'telegram'] as const;
+
 export type SessionSummary = {
   id: string; title: string; kind: 'user' | 'system'; privacy_mode: 'PUBLIC' | 'STRICT_LOCAL';
   pinned: number; archived: number; draft_text: string; last_message_preview: string;
@@ -5,10 +9,10 @@ export type SessionSummary = {
 };
 export type MailNotification = { type: 'notification'; source: 'mail'; digestId: string;
   urgency: 'normal' | 'urgent'; title: string; summary: string[] };
-export type Privacy = 'PUBLIC' | 'SENSITIVE' | 'STRICT_LOCAL';
+export type Privacy = typeof privacyLevels[number];
 export type Slot = 'main' | 'fast' | 'heartbeat' | 'private';
 export type Priority = 'P0' | 'P1' | 'P2' | 'P3';
-export type TargetChannel = 'web' | 'all_im' | 'feishu' | 'telegram';
+export type TargetChannel = typeof targetChannels[number];
 export type BackgroundTurn = {
   kind: 'cron' | 'heartbeat' | 'webhook';
   ceiling: 'L0' | 'L1';
@@ -41,7 +45,7 @@ export type ApprovalItem = {
 };
 export type Ticket = { id: string; turn: string; expiresAt: number; items: ApprovalItem[] };
 export type MemoryKind = 'fact' | 'preference' | 'episode' | 'person' | 'todo_context';
-export type MemoryPrivacy = Privacy | 'STANDARD' | 'SENSITIVE';
+export type MemoryPrivacy = Privacy | 'STANDARD';
 export type MemoryDraft = { kind: MemoryKind; content: string; importance: number; privacy_level: MemoryPrivacy };
 export type MemoryRecord = MemoryDraft & { id: string; status: 'active' | 'superseded' | 'archived'; updated_at: number };
 export type Event =

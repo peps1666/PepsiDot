@@ -84,7 +84,30 @@ async function checkOllama(origin: string, expected: string[]) {
     const local = models.filter(model => !model.remote_host && !model.remote_model).map(model => model.name);
     const missing = expected.filter(model => !local.includes(model) && !local.includes(model + ':latest'));
     console.log(missing.length ? `Ollama ${origin} 可连接，缺少本地模型 ${missing.join('、')}` : `Ollama ${origin} 及本地模型正常`);
-  } catch { console.log('Ollama 无法连接 ' + origin); }
+    if (missing.length) process.exitCode = 1;
+  } catch {
+    console.log('Ollama 无法连接 ' + origin);
+    process.exitCode = 1;
+  }
+}
+
+async function checkEmbedding(config: Extract<ReturnType<typeof loadConfig>['config']['local_embedding'], { provider: 'openai_compatible' }>) {
+  const { baseURL, headers } = compatibleConnection(config);
+  try {
+    const response = await fetch(baseURL + '/embeddings', {
+      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(2500),
+      headers: { ...headers, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: config.model, input: ['PepsiDot doctor'] }),
+    });
+    if (!response.ok) throw new Error();
+    const data = (await response.json()).data;
+    const vector = data?.[0]?.embedding;
+    if (!Array.isArray(vector) || !vector.length || !vector.every(Number.isFinite)) throw new Error();
+    console.log(`向量侧车 ${baseURL}（${config.model}）正常`);
+  } catch {
+    console.log(`向量侧车 ${baseURL}（${config.model}）不可用`);
+    process.exitCode = 1;
+  }
 }
 
 export async function doctor() {
@@ -100,7 +123,7 @@ export async function doctor() {
   if (!vec || !supported) process.exitCode = 1;
   const home = configHome();
   const path = join(home,'config.yaml');
-  const config = configSchema.parse(existsSync(path) ? parseDocument(await readFile(path,'utf8')).toJS() : {});
+  const config = configSchema.parse((existsSync(path) ? parseDocument(await readFile(path,'utf8')).toJS() : undefined) ?? {});
   for (const dir of [home,join(home,'data'),resolve(home,config.workspace),join(home,'skills')]) {
     try { await access(dir,constants.R_OK | constants.W_OK); console.log(`目录可读写 ${dir}`); }
     catch { console.log(`目录缺失或不可读写 ${dir}`); }
@@ -128,7 +151,7 @@ export async function doctor() {
     const origin = localEndpoint(embedding.url).origin;
     ollama.set(origin, [...(ollama.get(origin) ?? []), embedding.model]);
   } else if (embedding.provider === 'none') console.log('向量已关闭，当前使用本地词法检索');
-  else console.log(`向量侧车已配置 ${embedding.base_url}（${embedding.model}）`);
+  else await checkEmbedding(embedding);
   for (const [origin, models] of ollama) await checkOllama(origin, models);
   await Promise.all(config.mail.accounts.map(async account => {
     const result = await probeMail(account);
