@@ -22,6 +22,7 @@
 
 .stream {
   overflow-y: auto;
+  overflow-anchor: none;
   position: relative;
   min-width: 0;
   scrollbar-gutter: stable;
@@ -196,6 +197,34 @@
 .user-row {
   display: flex;
   justify-content: flex-end;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.user-actions, .user-edit-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0.25rem;
+}
+
+.user-actions { opacity: 0.65; }
+.user-row:hover .user-actions, .user-row:focus-within .user-actions { opacity: 1; }
+.user-actions button { font-size: 0.75rem; }
+
+.resend-form {
+  flex: 0 0 100%;
+  min-width: 0;
+  display: grid;
+  justify-items: end;
+  gap: 0.35rem;
+}
+
+.resend-form textarea {
+  width: min(100%, 640px);
+  min-width: 0;
+  resize: vertical;
 }
 
 .bubble {
@@ -230,6 +259,9 @@
   align-items: center;
   gap: 0.52rem;
 }
+
+.turn-meta, .context-usage { font-variant-numeric: tabular-nums; }
+button.turn-meta { min-height: 0; }
 
 .avatar {
   display: grid;
@@ -739,7 +771,6 @@ pre.diff {
   border-color: var(--vault-hover);
 }
 
-.stream { overflow-anchor: none; }
 .back-to-bottom {
   grid-area: 1 / 1 / 2 / 2;
   position: absolute;

@@ -45,6 +45,7 @@ export function MemoryPanel({ api }: { api: Api }) {
   const [stats, setStats] = useState<MemoryStats>();
   const [showSuperseded, setShowSuperseded] = useState(false);
   const [query, setQuery] = useState('');
+  const [searching, setSearching] = useState(false);
   const [kindFilter, setKindFilter] = useState<'all' | MemoryKind>('all');
   const [draft, setDraft] = useState<MemoryDraft & { id?: string }>();
   const [error, setError] = useState('');
@@ -73,7 +74,11 @@ export function MemoryPanel({ api }: { api: Api }) {
   }, [api, revision]);
 
   useEffect(() => {
-    if (!query.trim()) return;
+    if (!query.trim()) {
+      setSearching(false);
+      return;
+    }
+    setSearching(true);
     const controller = new AbortController();
     const timer = setTimeout(() => {
       void api<MemoryRecord[]>(route + '?' + new URLSearchParams({ q: query }), 'GET', undefined, controller.signal)
@@ -82,7 +87,8 @@ export function MemoryPanel({ api }: { api: Api }) {
           setMatches(rows);
           setListError('');
         })
-        .catch(err => { if (!controller.signal.aborted) setListError(errorMessage(err)); });
+        .catch(err => { if (!controller.signal.aborted) setListError(errorMessage(err)); })
+        .finally(() => { if (!controller.signal.aborted) setSearching(false); });
     }, 250);
     return () => { controller.abort(); clearTimeout(timer); };
   }, [api, query, revision]);
@@ -213,6 +219,7 @@ export function MemoryPanel({ api }: { api: Api }) {
           </button>
         </div>
 
+        {searching && <p className="muted memory-search-status" role="status">正在更新搜索结果…</p>}
         <div className="filter-chips" role="group" aria-label="按类型筛选">
           <button
             type="button"

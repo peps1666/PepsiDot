@@ -61,11 +61,6 @@
 .info-callout p { margin: 0; overflow-wrap: anywhere; }
 
 .mail-toast {
-  position: absolute;
-  z-index: 20;
-  top: calc(var(--topbar-height) + 0.65rem);
-  right: 0.85rem;
-  width: min(360px, calc(100% - 1.7rem));
   display: grid;
   gap: 0.5rem;
   overflow-wrap: anywhere;
@@ -93,7 +88,6 @@
 }
 
 .toast-stack .mail-toast, .workbench-toast {
-  position: static;
   width: 100%;
   pointer-events: auto;
 }

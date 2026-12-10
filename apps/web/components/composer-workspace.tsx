@@ -40,6 +40,7 @@ export function useComposerWorkspace(
   const nextCaret = useRef<number>(undefined);
   const uploadLock = useRef(false);
   const [caret, setCaret] = useState<number>();
+  const [composing, setComposing] = useState(false);
   const [dismissed, setDismissed] = useState<string>();
   const [activeIndex, setActiveIndex] = useState(0);
   const [result, setResult] = useState<{ query: string; files: string[]; message: string }>();
@@ -48,15 +49,17 @@ export function useComposerWorkspace(
   const [uploadStatus, setUploadStatus] = useState<{ text: string; error?: boolean }>();
   const token = visible && caret !== undefined ? mentionAt(draft, caret) : undefined;
   const tokenKey = token ? `${token.start}:${token.query}` : undefined;
-  const mention = tokenKey !== dismissed ? token : undefined;
+  const mention = !composing && tokenKey !== dismissed ? token : undefined;
   const query = mention?.query;
   const current = result?.query === query ? result : undefined;
-  const files = current?.files ?? [];
+  const files = result?.files ?? [];
 
   useEffect(() => {
-    setResult(undefined);
     setActiveIndex(0);
-    if (query === undefined) return;
+    if (query === undefined) {
+      setResult(undefined);
+      return;
+    }
     const controller = new AbortController();
     const { signal } = controller;
     const timer = setTimeout(() => {
@@ -107,26 +110,34 @@ export function useComposerWorkspace(
     setDismissed(tokenKey);
     setDraft(text);
     input.current?.focus();
+    setCaret(nextCaret.current);
   };
 
   const handleKey = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (!mention || event.nativeEvent.isComposing) return;
+    if (!mention || event.nativeEvent.isComposing) return false;
     if (event.key === 'Escape') {
       event.preventDefault();
       event.stopPropagation();
       setDismissed(tokenKey);
-    } else if (files.length && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
+    } else if (current && files.length && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
       event.preventDefault();
       const step = event.key === 'ArrowDown' ? 1 : -1;
       setActiveIndex(index => (index + step + files.length) % files.length);
-    } else if ((event.key === 'Enter' && !event.shiftKey) || (event.key === 'Tab' && !event.shiftKey && files.length)) {
+    } else if (current && files[activeIndex] && !event.shiftKey && (event.key === 'Enter' || event.key === 'Tab')) {
       event.preventDefault();
-      if (files[activeIndex]) insert(files[activeIndex]);
+      insert(files[activeIndex]);
+    } else {
+      return false;
     }
+    return true;
   };
 
   const upload = async (file: File) => {
     if (uploadLock.current) return;
+    if (file.size === 0) {
+      setUploadStatus({ error: true, text: '文件内容不能为空' });
+      return;
+    }
     if (file.size > fileLimit || /\.(?:pem|key|pfx|p12)$/i.test(file.name)) {
       setUploadStatus({ error: true, text: file.size > fileLimit
         ? '文件大小不能超过 512 KiB。' : '无法上传密钥或证书文件（.pem、.key、.pfx、.p12）。' });
@@ -186,23 +197,26 @@ export function useComposerWorkspace(
     },
     textareaProps: {
       'aria-controls': mention && files.length ? listId : undefined,
-      'aria-activedescendant': mention && files[activeIndex] ? `${listId}-${activeIndex}` : undefined,
+      'aria-activedescendant': mention && current && files[activeIndex] ? `${listId}-${activeIndex}` : undefined,
       onChange() { setDismissed(undefined); readSelection(); },
       onSelect: readSelection,
       onFocus: readSelection,
+      onCompositionStart() { setComposing(true); },
+      onCompositionEnd() { setComposing(false); readSelection(); },
       onBlur() { setCaret(undefined); },
     },
+    composing,
     handleKey,
     picker: mention && (
-      <div className="workspace-picker">
-        {files.length ? <ul ref={list} id={listId} role="listbox" aria-label="工作区文件">
+      <div className="workspace-picker" onMouseDown={event => event.preventDefault()}>
+        {files.length ? <ul ref={list} id={listId} role="listbox" aria-label="工作区文件" aria-busy={!current}>
           {files.map((path, index) => (
-            <li key={path} id={`${listId}-${index}`} role="option" aria-selected={index === activeIndex}
-              onMouseDown={event => event.preventDefault()} onClick={() => insert(path)}>
+            <li key={path} id={`${listId}-${index}`} role="option" aria-selected={!!current && index === activeIndex}
+              onClick={() => insert(path)}>
               <Icon name="file" /><span>{path}</span>
             </li>
           ))}
-        </ul> : <p role="status">{current?.message ?? '正在查找工作区文件…'}</p>}
+        </ul> : <p role="status">{result?.message ?? '正在查找工作区文件…'}</p>}
       </div>
     ),
     attachment: (

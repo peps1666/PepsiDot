@@ -421,3 +421,19 @@
   color: var(--vault);
   border-color: var(--vault-border);
 }
+dialog:has(> .dialog-body > .workspace-drawer) {
+  position: fixed;
+  inset: 0 0 0 auto;
+  width: min(100%, 600px);
+  height: 100dvh;
+  max-width: 100%;
+  max-height: 100dvh;
+  margin: 0;
+  border-radius: var(--radius-lg) 0 0 var(--radius-lg);
+  animation: workspace-drawer-in 220ms var(--ease-standard);
+}
+
+@keyframes workspace-drawer-in {
+  from { transform: translateX(100%); }
+  to { transform: translateX(0); }
+}

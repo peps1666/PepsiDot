@@ -700,3 +700,197 @@ button.local-notice-toggle {
 @media (max-width: 740px) {
   .skills-layout { grid-template-columns: minmax(0, 1fr); }
 }
+.studio-segments {
+  display: inline-flex;
+  align-self: flex-start;
+  gap: 0.25rem;
+  padding: 0.25rem;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface-subtle);
+}
+
+.studio-segments button {
+  background: transparent;
+  border-color: transparent;
+  border-radius: var(--radius-sm);
+  color: var(--ink-secondary);
+}
+
+.studio-segments button[aria-pressed="true"] {
+  color: var(--accent);
+  background: var(--bg-surface);
+  border-color: var(--border-default);
+  box-shadow: var(--shadow-sm);
+}
+
+.diagnostic-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
+  gap: 1rem;
+}
+
+.diagnostic-card, .diagnostic-logs li {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.diagnostic-fields, .diagnostic-card p, .shortcut-list {
+  margin: 0;
+}
+
+.diagnostic-fields > div, .shortcut-list > div {
+  display: grid;
+  grid-template-columns: minmax(6rem, 32%) minmax(0, 1fr);
+  align-items: baseline;
+  gap: 0.65rem;
+  padding-block: 0.45rem;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.diagnostic-fields dt, .logs-auto, .workspace-file-meta {
+  color: var(--ink-secondary);
+  font-size: 0.82rem;
+}
+
+.diagnostic-fields dd, .shortcut-list dd {
+  margin: 0;
+}
+
+.logs-auto, .workspace-file-meta, .workspace-breadcrumbs, .workspace-breadcrumbs > span {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  flex-wrap: wrap;
+}
+
+.diagnostic-logs, .workspace-file-list, .workspace-trash-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+}
+
+.diagnostic-logs li, .workspace-trash-list li {
+  padding: 0.65rem 0.85rem;
+}
+
+.diagnostic-logs li + li, .workspace-trash-list li + li, .workspace-file-list li + li {
+  border-top: 1px solid var(--border-subtle);
+}
+
+.log-summary {
+  display: grid;
+  grid-template-columns: 10rem 3rem minmax(0, 1fr);
+  align-items: baseline;
+  gap: 0.65rem;
+}
+
+.log-summary time, .diagnostic-logs summary {
+  font-size: 0.8rem;
+  color: var(--ink-secondary);
+}
+
+.diagnostic-logs details {
+  margin-top: 0.45rem;
+}
+
+.diagnostic-logs summary {
+  cursor: pointer;
+}
+
+.diagnostic-logs pre, .workspace-code, .workspace-markdown pre {
+  margin: 0.5rem 0 0;
+  padding: 0.8rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface-subtle);
+  overflow: auto;
+}
+
+.workspace-drawer, .workspace-browser {
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+}
+
+.workspace-file-list button {
+  width: 100%;
+  justify-content: flex-start;
+  gap: 0.55rem;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  text-align: left;
+}
+
+.workspace-file-list button[aria-current] {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.workspace-file-list small, .workspace-file-meta {
+  color: var(--ink-secondary);
+}
+
+.workspace-entry-name {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.workspace-file-preview {
+  border-top: 1px solid var(--border-default);
+  padding-top: 0.85rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.workspace-preview-heading, .workspace-trash-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 0.55rem;
+  overflow-wrap: anywhere;
+}
+
+.workspace-preview-heading h3 {
+  margin: 0 0 0.35rem;
+  font-size: 1rem;
+}
+
+.workspace-markdown {
+  padding-block: 0.5rem;
+  overflow-x: auto;
+}
+
+.workspace-restore-error {
+  margin: 0.35rem 0 0;
+  color: var(--red);
+  font-size: 0.84rem;
+}
+
+.shortcut-list > div {
+  grid-template-columns: minmax(8rem, 43%) minmax(0, 1fr);
+}
+
+.shortcut-list > div:first-child {
+  border-top: 0;
+}
+
+.shortcut-list kbd {
+  display: inline-block;
+  padding: 0.15rem 0.45rem;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface-subtle);
+  font-size: 0.82rem;
+}
+
+.memory-search-status {
+  margin: 0;
+  font-size: 0.82rem;
+}

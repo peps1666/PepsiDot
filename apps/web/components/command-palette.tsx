@@ -1,4 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import { Icon } from '../icons.js';
 import { Modal } from './modal.js';
 
@@ -33,14 +34,15 @@ export function CommandPalette({ commands, close }: { commands: Command[]; close
   }, [activeId]);
 
   const execute = (command: Command) => {
-    close();
+    // Closing the dialog restores focus. Let the command set focus afterward.
+    flushSync(close);
     command.run();
   };
 
   return <Modal title="命令面板" icon="search" close={close}>
     <div className="search-field command-search">
       <Icon name="search" />
-      <input ref={input} role="combobox" aria-label="搜索命令" aria-autocomplete="list" aria-expanded="true"
+      <input ref={input} role="combobox" aria-label="搜索命令" aria-autocomplete="list" aria-expanded={results.length > 0}
         aria-controls={listId} aria-activedescendant={activeId}
         placeholder="搜索会话、页面或操作…" value={query}
         onChange={event => { setQuery(event.target.value); setSelected(0); }}
@@ -52,12 +54,16 @@ export function CommandPalette({ commands, close }: { commands: Command[]; close
           } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
             event.preventDefault();
             setSelected((active + (event.key === 'ArrowDown' ? 1 : -1) + results.length) % results.length);
+          } else if (event.key === 'Home' || event.key === 'End') {
+            event.preventDefault();
+            setSelected(event.key === 'Home' ? 0 : results.length - 1);
           }
         }} />
     </div>
     <div className="command-results" id={listId} role="listbox" aria-label="命令结果">
       {results.map((command, index) => <button type="button" role="option" tabIndex={-1}
         aria-selected={index === active} id={`${listId}-${index}`} key={command.id}
+        onMouseEnter={() => setSelected(index)}
         onClick={() => execute(command)}>
         <span>{command.label}</span>{command.detail && <small>{command.detail}</small>}
       </button>)}
