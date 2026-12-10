@@ -62,7 +62,7 @@ test('reconnect snapshots preserve older pages and update overlapping turns with
   expect(mergeSnapshot([old, start, delta], [])).toEqual([old, start, delta]);
 });
 
-test('workbench streams a safe Markdown reply, preserves chat across views, and pauses and resumes jobs without browser errors', async () => {
+test('workbench streams safe Markdown, preserves paginated history across reconnects, and pauses and resumes jobs', async () => {
   const home = await mkdtemp(join(tmpdir(), 'pepsidot-web-'));
   try {
     await writeFile(join(home, 'config.yaml'), 'local_embedding:\n  provider: none\n');
@@ -77,7 +77,7 @@ test('workbench streams a safe Markdown reply, preserves chat across views, and 
     });
     try {
       gateway.store.sessions.create('long-history', '分页会话');
-      for (let index = 0; index < 45; index++) {
+      for (let index = 0; index < 95; index++) {
         const turn = gateway.store.begin('long-history', 'PUBLIC');
         gateway.store.append(turn, 'event', { type: 'start', turn, text: '分页消息 ' + index });
         gateway.store.append(turn, 'event', { type: 'delta', turn, text: '用于核对历史位置的回复' });
@@ -129,11 +129,11 @@ test('workbench streams a safe Markdown reply, preserves chat across views, and 
         await browserExpect(page.locator('article.turn')).toHaveCount(40);
         const stream = page.getByRole('region', { name: '对话记录' });
         await stream.evaluate(node => { node.scrollTop = 0; });
-        const anchor = page.locator('article.turn').filter({ has: page.getByText('分页消息 5', { exact: true }) });
+        const anchor = page.locator('article.turn').filter({ has: page.getByText('分页消息 55', { exact: true }) });
         const anchorOffset = () => anchor.evaluate(node => node.getBoundingClientRect().top - node.closest('.stream')!.getBoundingClientRect().top);
         const before = await anchorOffset();
         await page.getByRole('button', { name: '加载更早消息' }).click();
-        await browserExpect(page.locator('article.turn')).toHaveCount(45);
+        await browserExpect(page.locator('article.turn')).toHaveCount(90);
         await browserExpect.poll(async () => Math.abs(await anchorOffset() - before)).toBeLessThanOrEqual(1);
         const scrollTop = await stream.evaluate(node => node.scrollTop);
         await page.getByRole('button', { name: 'Trace 与费用', exact: true }).click();
@@ -141,6 +141,19 @@ test('workbench streams a safe Markdown reply, preserves chat across views, and 
         expect(await stream.evaluate(node => node.scrollTop)).toBe(scrollTop);
         await page.getByRole('button', { name: '回到底部' }).click();
         await browserExpect(page.locator('article.turn').last()).toBeInViewport();
+
+        const liveSocket = [...gateway.clients].find(([, session]) => session === 'long-history')?.[0];
+        expect(liveSocket).toBeDefined();
+        liveSocket!.close(1012);
+        const offlineTurn = gateway.store.begin('long-history', 'PUBLIC');
+        gateway.store.append(offlineTurn, 'event', { type: 'start', turn: offlineTurn, text: '断线期间的消息' });
+        gateway.store.finish(offlineTurn, 'finished', false);
+        await browserExpect(page.getByText('网关已连接')).toBeVisible();
+        await browserExpect(page.locator('article.turn').last()).toContainText('断线期间的消息');
+        await browserExpect(page.locator('article.turn')).toHaveCount(91);
+        await stream.evaluate(node => { node.scrollTop = 0; });
+        await page.getByRole('button', { name: '加载更早消息' }).click();
+        await browserExpect(page.locator('article.turn')).toHaveCount(96);
         expect(errors).toEqual([]);
       } finally {
         await browser.close();
