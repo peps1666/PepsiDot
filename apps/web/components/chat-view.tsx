@@ -1,9 +1,14 @@
-import { isValidElement, memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { isValidElement, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import Markdown, { type Components } from 'react-markdown';
 import remarkBreaks from 'remark-breaks';
 import remarkGfm from 'remark-gfm';
 import type { Event, Mutation, Privacy, Ticket } from '../../../packages/shared/protocol.js';
 import { CopyButton } from './copy-button.js';
+import { ArtifactCanvas, extractArtifacts, type ArtifactItem } from './artifact-canvas.js';
+import { DotOrb, type DotOrbState } from './dot-orb.js';
+import { ReadAloudButton, VoiceInputButton } from './voice-controls.js';
+import { parseSlashCommand, useSlashMenu, type SlashCommand } from './composer-slash.js';
+import { api, errorMessage } from '../lib/api.js';
 import { composerLimit, useComposerWorkspace } from './composer-workspace.js';
 import { highlight } from '../lib/highlight.js';
 import type { HistoryPage } from '../hooks/use-gateway-ws.js';
@@ -256,6 +261,82 @@ function AssistantMarkdown({ text }: { text: string }) {
   return useMemo(() => <Markdown remarkPlugins={[remarkGfm, remarkBreaks]} components={markdownComponents}>{text}</Markdown>, [text]);
 }
 
+type RememberTurn = (reply: string, turn: string) => void | Promise<void>;
+type ForkTurn = (turn: string) => void | Promise<void>;
+type HandleSlashCommand = (command: SlashCommand, argument: string) => boolean | Promise<boolean>;
+type ArtifactSelection = { turn: string; items: ArtifactItem[]; index: number };
+
+function TurnCompanionActions({
+  reply, turn, privacy, privateLane, strict, busy, connected, onRemember, onFork, onPreview,
+}: {
+  reply: string;
+  turn: TurnView;
+  privacy: Privacy;
+  privateLane: boolean;
+  strict: boolean;
+  busy: boolean;
+  connected: boolean;
+  onRemember?: RememberTurn;
+  onFork?: ForkTurn;
+  onPreview: (selection: ArtifactSelection) => void;
+}) {
+  const artifacts = useMemo(() => extractArtifacts(reply), [reply]);
+  const remembering = useRef(false);
+  const forking = useRef(false);
+  const [memoryState, setMemoryState] = useState<'idle' | 'saving' | 'saved'>('idle');
+  const [forkingTurn, setForkingTurn] = useState(false);
+  const [failure, setFailure] = useState('');
+
+  const remember = async () => {
+    if (remembering.current) return;
+    remembering.current = true;
+    setMemoryState('saving');
+    setFailure('');
+    try {
+      if (onRemember) await onRemember(reply, turn.start.turn);
+      else {
+        const recorded = turn.records.filter(record => record.type === 'privacy').map(record => record.privacy);
+        const privacyLevel = privateLane || strict || recorded.includes('STRICT_LOCAL') || privacy === 'STRICT_LOCAL'
+          ? 'STRICT_LOCAL' : recorded.includes('SENSITIVE') || privacy === 'SENSITIVE' ? 'SENSITIVE' : 'STANDARD';
+        const distilled = reply.trim().slice(0, 2000).replace(/[\uD800-\uDBFF]$/, '');
+        await api('/api/memories', 'POST', { kind: 'fact', content: distilled, privacy_level: privacyLevel, importance: 0.6 });
+      }
+      setMemoryState('saved');
+    } catch (error) {
+      remembering.current = false;
+      setMemoryState('idle');
+      setFailure('保存记忆失败：' + errorMessage(error));
+    }
+  };
+
+  const fork = async () => {
+    if (!onFork || forking.current) return;
+    forking.current = true;
+    setForkingTurn(true);
+    setFailure('');
+    try {
+      await onFork(turn.start.turn);
+    } catch (error) {
+      setFailure('创建分支失败：' + errorMessage(error));
+    } finally {
+      forking.current = false;
+      setForkingTurn(false);
+    }
+  };
+
+  return <>
+    <button type="button" className="btn-sm ghost" disabled={!connected || memoryState !== 'idle'} onClick={() => void remember()}>
+      {memoryState === 'saved' ? '已记住' : memoryState === 'saving' ? '正在记住…' : '记住这条'}
+    </button>
+    {onFork && <button type="button" className="btn-sm ghost" disabled={!connected || busy || forkingTurn}
+      onClick={() => void fork()}>分支对话</button>}
+    {artifacts.length > 0 && <button type="button" className="btn-sm ghost"
+      onClick={() => onPreview({ turn: turn.start.turn, items: artifacts, index: 0 })}>画布预览</button>}
+    <ReadAloudButton text={reply} />
+    {failure && <span className="companion-action-error" role="status">{failure}</span>}
+  </>;
+}
+
 type TurnProps = {
   turn: TurnView;
   highlighted: boolean;
@@ -265,6 +346,13 @@ type TurnProps = {
   mutations: ReadonlyMap<string, Mutation>;
   tickets: ReadonlyMap<string, Ticket>;
   unattached: Mutation[];
+  orbState?: DotOrbState;
+  privacy: Privacy;
+  privateLane: boolean;
+  strict: boolean;
+  onRemember?: RememberTurn;
+  onFork?: ForkTurn;
+  onPreview: (selection: ArtifactSelection) => void;
   onUndo: (mutation: Mutation) => Promise<void>;
   onReviewTicket: (id: string) => void;
   onResolveItem: (id: string, status: 'DONE' | 'FAILED') => void;
@@ -285,7 +373,8 @@ function MessageTime({ at }: { at?: string }) {
 }
 
 const TurnItem = memo(function TurnItem({
-  turn, highlighted, isLast, busy, connected, mutations, tickets, unattached, onUndo, onReviewTicket, onResolveItem, onRetry, onResubmit, onTrace,
+  turn, highlighted, isLast, busy, connected, mutations, tickets, unattached, orbState, privacy, privateLane, strict,
+  onRemember, onFork, onPreview, onUndo, onReviewTicket, onResolveItem, onRetry, onResubmit, onTrace,
 }: TurnProps) {
   const [edit, setEdit] = useState<string>();
   const output: ReactNode[] = [];
@@ -434,6 +523,10 @@ const TurnItem = memo(function TurnItem({
             {assistantText && <CopyButton text={assistantText} label="复制回复" className="reply-copy" />}
             {(turn.status === 'finished' || turn.status === 'cancelled') && <button type="button" className="btn-sm ghost"
               disabled={disabled} onClick={() => resubmit(turn.start.text)}>重新生成</button>}
+            {turn.status === 'finished' && assistantText.trim() && <TurnCompanionActions
+              reply={assistantText} turn={turn} privacy={privacy} privateLane={privateLane} strict={strict}
+              busy={busy} connected={connected} onRemember={onRemember} onFork={onFork} onPreview={onPreview}
+            />}
           </div>}
         </div>
         {output}
@@ -449,7 +542,9 @@ const TurnItem = memo(function TurnItem({
           ))}
         {turn.status === undefined && (
           <p className="turn-status">
-            <span className="thinking-dots" aria-hidden="true"><i /><i /><i /></span>
+            {orbState
+              ? <DotOrb state={orbState} size="sm" />
+              : <span className="thinking-dots" aria-hidden="true"><i /><i /><i /></span>}
             处理中…
           </p>
         )}
@@ -537,6 +632,10 @@ export function ChatView({
   filter,
   clearFilter,
   onSend,
+  onRemember,
+  onFork,
+  onSlashCommand,
+  todaySlot,
   onCancel,
   onUndo,
   onReviewTicket,
@@ -566,6 +665,10 @@ export function ChatView({
   filter: string;
   clearFilter: () => void;
   onSend: (event: FormEvent, action?: 'chat' | 'steer') => void;
+  onRemember?: RememberTurn;
+  onFork?: ForkTurn;
+  onSlashCommand?: HandleSlashCommand;
+  todaySlot?: ReactNode;
   onCancel: () => void;
   onUndo: (mutation: Mutation) => Promise<void>;
   onReviewTicket: (ticketId: string) => void;
@@ -573,8 +676,55 @@ export function ChatView({
 }) {
   const content = useRef<HTMLElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
-  const workspace = useComposerWorkspace(input, draft, setDraft, visible);
   const follow = useRef(true);
+  const workspace = useComposerWorkspace(input, draft, setDraft, visible);
+  const [activeArtifact, setActiveArtifact] = useState<ArtifactSelection>();
+  const previewTrigger = useRef<HTMLElement | null>(null);
+  const previewPanel = useRef<HTMLDivElement>(null);
+  const [slashError, setSlashError] = useState('');
+  const slashPending = useRef(false);
+  const latestDraft = useRef(draft);
+  useLayoutEffect(() => { latestDraft.current = draft; }, [draft]);
+
+  const runSlashCommand = async (command: SlashCommand, argument: string, unhandled: () => void) => {
+    if (slashPending.current) return;
+    slashPending.current = true;
+    setSlashError('');
+    try {
+      let handled = await onSlashCommand?.(command, argument);
+      if (!handled && !onSlashCommand && command === 'private') {
+        if (!privateLane) setStrict(!strict);
+        handled = true;
+      }
+      if (!handled && !onSlashCommand && command === 'stop' && busy) {
+        onCancel();
+        handled = true;
+      }
+      if (latestDraft.current === draft) {
+        if (handled) setDraft('');
+        else unhandled();
+      }
+    } catch (error) {
+      setSlashError('快捷指令执行失败：' + errorMessage(error));
+    } finally {
+      slashPending.current = false;
+    }
+  };
+
+  const slash = useSlashMenu(draft, command => {
+    if (command === 'remember') setDraft('/remember ');
+    else if (!connected) setDraft('/' + command);
+    else void runSlashCommand(command, '', () => setDraft('/' + command));
+  });
+
+  const submit = (event: FormEvent, action: 'chat' | 'steer') => {
+    event.preventDefault();
+    if (!connected || !draft.trim() || slashPending.current) return;
+    follow.current = true;
+    const command = parseSlashCommand(draft);
+    if (command) void runSlashCommand(command.name, command.args, () => onSend(event, action));
+    else onSend(event, action);
+  };
   const [away, setAway] = useState(false);
   const [loadingEarlier, setLoadingEarlier] = useState(false);
   const anchor = useRef<{ events: Event[]; turn: HTMLElement; offset: number } | undefined>(undefined);
@@ -591,6 +741,22 @@ export function ChatView({
   useLayoutEffect(() => { previous.current = grouped; }, [grouped]);
   const turns = [...grouped.values()];
   const last = turns.at(-1);
+  const local = privateLane || strict || privacy === 'STRICT_LOCAL';
+  const streaming = last?.status === undefined && last?.records.some(record => record.type === 'delta' && !!record.text);
+  const orbState: DotOrbState = !connected ? 'offline' : local ? 'vault' : streaming ? 'streaming' : busy ? 'thinking' : 'idle';
+  const artifact = activeArtifact && grouped.has(activeArtifact.turn) ? activeArtifact : undefined;
+  const openArtifact = useCallback((selection: ArtifactSelection) => {
+    previewTrigger.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    setActiveArtifact(selection);
+  }, []);
+  const artifactTurn = artifact?.turn;
+  useLayoutEffect(() => {
+    if (artifactTurn) previewPanel.current?.focus();
+  }, [artifactTurn]);
+  const closeArtifact = () => {
+    setActiveArtifact(undefined);
+    previewTrigger.current?.focus();
+  };
   const context = turns.findLast(turn => turn.meta?.contextTokens != null && !!turn.meta.maxContextTokens)?.meta;
   const query = filter.trim().toLowerCase();
   const filteredTurns = query ? turns.filter(turn => matchesTurn(turn, query)) : turns;
@@ -663,7 +829,7 @@ export function ChatView({
   }, [highlightedTurn]);
 
   return (
-    <div className="chat-layout">
+    <div className="chat-layout" data-artifact-open={!!artifact}>
       <section
         className="stream"
         ref={content}
@@ -682,7 +848,7 @@ export function ChatView({
               {restricted ? '本地隐私保护已开启 · 数据不离机' : '本地优先 · 可审计差异与长期记忆'}
             </span>
             <div className="empty-mark">
-              <BrandMark />
+              <DotOrb state={orbState} size="lg" />
             </div>
             <h2>今天想推进什么任务？</h2>
             <p>
@@ -712,6 +878,7 @@ export function ChatView({
                 </button>
               ))}
             </div>
+            {todaySlot && <div className="empty-today">{todaySlot}</div>}
           </div>
         ) : (
           <div className="turns-container">
@@ -736,6 +903,13 @@ export function ChatView({
               mutations={mutationsByTurn.get(turn.start.turn) ?? noChanges}
               tickets={ticketsByTurn.get(turn.start.turn) ?? noChanges}
               unattached={turn === last ? unattached : noMutations}
+              orbState={turn === last ? orbState : undefined}
+              privacy={privacy}
+              privateLane={privateLane}
+              strict={strict}
+              onRemember={onRemember}
+              onFork={onFork}
+              onPreview={openArtifact}
               onUndo={onUndo}
               onReviewTicket={onReviewTicket}
               onResolveItem={onResolveItem}
@@ -760,17 +934,21 @@ export function ChatView({
           <form
             className="composer"
             {...workspace.formProps}
-            onSubmit={event => {
-              follow.current = true;
-              onSend(event, 'chat');
-            }}
+            onSubmit={event => submit(event, 'chat')}
           >
             {workspace.picker}
+            {slash.popover}
             <textarea
               ref={input}
               {...workspace.textareaProps}
               value={draft}
+              aria-controls={slash.controls ?? workspace.textareaProps['aria-controls']}
+              aria-activedescendant={slash.activeDescendant ?? workspace.textareaProps['aria-activedescendant']}
+              onFocus={() => { workspace.textareaProps.onFocus(); slash.onFocus(); }}
+              onBlur={() => { workspace.textareaProps.onBlur(); slash.onBlur(); }}
               onChange={event => {
+                slash.onChange();
+                setSlashError('');
                 setDraft(event.target.value);
                 workspace.textareaProps.onChange();
               }}
@@ -779,7 +957,7 @@ export function ChatView({
               maxLength={composerLimit}
               rows={2}
               onKeyDown={event => {
-                if (workspace.handleKey(event) || event.defaultPrevented || workspace.composing) return;
+                if (workspace.handleKey(event) || event.defaultPrevented || workspace.composing || slash.handleKey(event)) return;
                 if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
                   event.preventDefault();
                   event.currentTarget.form?.requestSubmit();
@@ -787,9 +965,14 @@ export function ChatView({
               }}
             />
             {workspace.feedback}
+            {slashError && <p className="companion-action-error" role="status">{slashError}</p>}
             <div className="composer-actions">
               <div className="composer-left">
                 {workspace.attachment}
+                <VoiceInputButton disabled={!connected || busy} onTranscript={text => {
+                  const prefix = latestDraft.current;
+                  setDraft((prefix + (prefix && !/\s$/.test(prefix) ? ' ' : '') + text).slice(0, composerLimit));
+                }} />
                 <label className="privacy-toggle">
                   <input
                     type="checkbox"
@@ -814,7 +997,7 @@ export function ChatView({
                   <button
                     type="button"
                     disabled={!connected || !draft.trim()}
-                    onClick={event => onSend(event, 'steer')}
+                    onClick={event => submit(event, 'steer')}
                   >
                     <Icon name="plus" />
                     追加补充
@@ -839,6 +1022,17 @@ export function ChatView({
           </form>
         </div>
       </footer>
+      {artifact && <div className="chat-artifact" ref={previewPanel} tabIndex={-1} onKeyDown={event => {
+        if (event.key === 'Escape') closeArtifact();
+      }}>
+        {artifact.items.length > 1 && <label className="chat-artifact-picker">
+          选择作品
+          <select value={artifact.index} onChange={event => setActiveArtifact({ ...artifact, index: Number(event.target.value) })}>
+            {artifact.items.map((item, index) => <option key={item.id} value={index}>{index + 1}. {item.title}</option>)}
+          </select>
+        </label>}
+        <ArtifactCanvas key={artifact.turn} artifact={artifact.items[artifact.index]} close={closeArtifact} />
+      </div>}
     </div>
   );
 }

@@ -60,21 +60,15 @@
 .empty-mark {
   display: grid;
   place-items: center;
-  width: 62px;
-  height: 62px;
   margin: 0 auto 1.25rem;
-  border-radius: 18px;
-  background: var(--accent-gradient);
-  color: #fff;
-  box-shadow: 0 10px 28px rgba(37, 99, 235, 0.25), inset 0 1px 0 rgba(255, 255, 255, 0.25);
 }
 
-[data-restricted="true"] .empty-mark {
-  background: linear-gradient(135deg, #6d28d9 0%, #4f46e5 100%);
-  box-shadow: 0 10px 28px rgba(109, 40, 217, 0.28);
+.empty-today {
+  margin-top: 1.25rem;
+  text-align: start;
 }
 
-.empty-hero h2 {
+.empty-hero > h2 {
   margin: 0 0 0.65rem;
   font-size: clamp(1.65rem, 3.6vw, 2.25rem);
   font-weight: 760;
@@ -82,7 +76,7 @@
   line-height: 1.2;
 }
 
-.empty-hero p {
+.empty-hero > p {
   max-width: 32rem;
   margin: 0 auto 1.85rem;
   color: var(--ink-secondary);
@@ -800,4 +794,69 @@ pre.diff {
   border-radius: 999px;
   background: var(--bg-surface-subtle);
   color: var(--ink-secondary);
+}
+
+.slash-picker [role="option"] {
+  display: grid;
+  grid-template-columns: minmax(6rem, auto) 1fr;
+  font-size: 0.85rem;
+}
+
+.slash-picker [role="option"] span { color: var(--ink-secondary); }
+
+.reply-actions > .dot-voice-button { font-size: 0.75rem; }
+
+.companion-action-error {
+  flex-basis: 100%;
+  margin: 0.2rem 0;
+  color: var(--ink-secondary);
+  font-size: 0.78rem;
+  overflow-wrap: anywhere;
+}
+
+.chat-artifact {
+  grid-column: 2;
+  grid-row: 1 / 3;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  overflow-y: auto;
+  padding: 0.75rem;
+  border-inline-start: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+}
+
+.chat-layout[data-artifact-open="true"] {
+  grid-template-columns: minmax(0, 1fr) minmax(16rem, 36%);
+}
+
+.chat-artifact-picker {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  color: var(--ink-secondary);
+  font-size: 0.85rem;
+}
+
+.chat-artifact-picker select {
+  min-width: 0;
+  flex: 1;
+  padding: 0.3rem;
+  color: inherit;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm);
+}
+
+@media (max-width: 900px) {
+  .chat-layout[data-artifact-open="true"] { grid-template-columns: minmax(0, 1fr); }
+
+  .chat-artifact {
+    position: absolute;
+    inset: 0;
+    z-index: 4;
+    border: 0;
+  }
 }
