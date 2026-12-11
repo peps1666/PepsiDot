@@ -2,6 +2,7 @@ import { Modal } from './modal.js';
 
 const shortcuts = [
   ['Ctrl / Cmd + K', '打开或关闭命令面板'],
+  ['Alt + F', '切换专注伴侣模式'],
   ['Enter', '发送消息'],
   ['Shift + Enter', '在消息中换行'],
   ['@', '引用工作区文件'],

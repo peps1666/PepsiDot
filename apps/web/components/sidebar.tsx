@@ -1,10 +1,13 @@
 import type { MouseEvent } from 'react';
 import type { SessionSummary } from '../../../packages/shared/protocol.js';
-import { BrandMark, Icon } from '../icons.js';
+import { Icon } from '../icons.js';
+import { DotOrb, type DotOrbState } from './dot-orb.js';
 import type { ProfileName } from './profile-view.js';
 
 export type View =
   | { kind: 'chat' }
+  | { kind: 'today' }
+  | { kind: 'chronicle' }
   | { kind: 'memory' }
   | { kind: 'skills' }
   | { kind: 'apps' }
@@ -17,6 +20,8 @@ export type Theme = 'light' | 'dark';
 
 type Props = {
   theme: Theme;
+  orbState: DotOrbState;
+  focusMode: boolean;
   view: View;
   sessionKey: string;
   sessionInfo?: SessionSummary;
@@ -36,17 +41,15 @@ type Props = {
 };
 
 export function Sidebar({
-  theme, view, sessionKey, sessionInfo, recentSessions, filter, workspace, session, unreadMail,
+  theme, orbState, focusMode, view, sessionKey, sessionInfo, recentSessions, filter, workspace, session, unreadMail,
   onTheme, onCloseMenu, onSession, onNew, onView, onWorkspace, onFilter, onExportMarkdown,
 }: Props) {
   return <>
     <div className="sidebar-backdrop" onClick={() => onCloseMenu()} aria-hidden="true" />
-    <aside className="sidebar" id="workbench-sidebar">
+    <aside className="sidebar" id="workbench-sidebar" inert={focusMode}>
       <div className="sidebar-header">
         <div className="brand">
-          <span className="logo">
-            <BrandMark />
-          </span>
+          <DotOrb state={orbState} size="sm" />
           <span className="brand-text">
             <span className="brand-name">PepsiDot</span>
             <span className="brand-sub">本地工作台</span>
@@ -107,6 +110,14 @@ export function Sidebar({
           <div className="nav-section-header">
             <span className="nav-label">工作台</span>
           </div>
+          <button type="button" className={`nav-item${view.kind === 'today' ? ' nav-active' : ''}`}
+            onClick={() => onView({ kind: 'today' })}>
+            <Icon name="sparkles" /><span className="nav-item-label">今日脉搏</span>
+          </button>
+          <button type="button" className={`nav-item${view.kind === 'chronicle' ? ' nav-active' : ''}`}
+            onClick={() => onView({ kind: 'chronicle' })}>
+            <Icon name="clock" /><span className="nav-item-label">时间轴</span>
+          </button>
           <button type="button" className={`nav-item${view.kind === 'apps' ? ' nav-active' : ''}`}
             onClick={() => onView({ kind: 'apps' })}>
             <Icon name="folder" /><span className="nav-item-label">已连接应用</span>

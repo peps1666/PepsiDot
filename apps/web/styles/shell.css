@@ -73,18 +73,6 @@
   letter-spacing: 0.02em;
 }
 
-.logo {
-  display: grid;
-  place-items: center;
-  width: 34px;
-  height: 34px;
-  flex: 0 0 auto;
-  border-radius: 10px;
-  background: var(--accent-gradient);
-  color: #fff;
-  box-shadow: 0 4px 12px rgba(37, 99, 235, 0.28);
-}
-
 .sidebar-controls {
   display: flex;
   align-items: center;
@@ -338,6 +326,12 @@
   animation: viewEnter 260ms var(--ease-out-expo);
 }
 
+.companion-view {
+  display: block;
+  overflow-y: auto;
+  padding: clamp(1rem, 3vw, 2rem);
+}
+
 .topbar {
   grid-area: 1 / 1;
   position: sticky;
@@ -392,6 +386,21 @@
   align-items: center;
   gap: 0.5rem;
   flex-shrink: 0;
+}
+
+.shell[data-focus-mode="true"] .focus-toggle {
+  background: var(--accent-soft);
+  border-color: var(--accent-soft-border);
+  color: var(--accent-ink);
+}
+
+.shell[data-focus-mode="true"] :is(.mobile-menu-btn, .history-toggle) {
+  display: none;
+}
+
+.shell[data-focus-mode="true"] .chat-main-column {
+  width: min(100%, 820px);
+  justify-self: center;
 }
 
 .status-dot {

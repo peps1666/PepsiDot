@@ -103,6 +103,11 @@
   .topbar-right .pill:first-of-type { display: none; }
   .topbar { padding-inline: 0.65rem; gap: 0.35rem; }
   .topbar-left, .topbar-right { gap: 0.32rem; }
+  .shell[data-focus-mode="true"] .topbar-right .pill[role="status"] {
+    font-size: 0;
+    gap: 0;
+    padding: 0.4rem;
+  }
 }
 
 @media (pointer: coarse) { .rail-actions button { min-height: 44px; opacity: 1; } }
@@ -187,7 +192,20 @@
   border-color var(--dur-fast) var(--ease-standard), box-shadow var(--dur-fast) var(--ease-standard); }
 
 @media (min-width: 761px) {
-  .sidebar { transition: background-color var(--dur-base) ease, border-color var(--dur-base) ease, color var(--dur-base) ease; }
+  .shell {
+    transition: grid-template-columns 280ms var(--ease-standard), background-color var(--dur-base) ease;
+  }
+  .shell[data-focus-mode="true"] { grid-template-columns: 0px minmax(0, 1fr); }
+  .sidebar {
+    overflow: clip;
+    transition: opacity 220ms var(--ease-standard), visibility 0s,
+      background-color var(--dur-base) ease, border-color var(--dur-base) ease, color var(--dur-base) ease;
+  }
+  .shell[data-focus-mode="true"] .sidebar {
+    opacity: 0;
+    visibility: hidden;
+    transition-delay: 0s, 220ms;
+  }
 }
 
 .example-card, .app-card, .rail-item, .outline-link, .memory-list li, .trace-list button {
