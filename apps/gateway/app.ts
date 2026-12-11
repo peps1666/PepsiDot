@@ -20,6 +20,7 @@ import type { Skills } from '../../packages/tools/skills.js';
 import { atomicWrite, type Workspace, type WorkspaceMutationJournal } from '../../packages/tools/workspace.js';
 import type { SessionLane } from './lane.js';
 import { HttpError, readJson } from './http-error.js';
+import { registerCompanion } from './companion-routes.js';
 import { registerApps } from './connected-apps.js';
 import { registerDiagnostics } from './diagnostics-routes.js';
 import { registerSessions } from './sessions.js';
@@ -130,6 +131,7 @@ export function createApp<State extends object>({
       memories: JSON.parse(recalled_memory_ids_json) });
   });
   registerSessions(app, { store, state, lane, clients, enqueue, broadcast });
+  registerCompanion(app, { store, config, home, options });
   app.get('/api/approvals/pending', c => {
     const tickets = store.db.prepare<[number], {
       id: string; turn: string; session: string; pendingCount: number; expiresAt: number;

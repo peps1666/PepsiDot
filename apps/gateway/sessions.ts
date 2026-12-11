@@ -2,10 +2,11 @@ import { randomUUID } from 'node:crypto';
 import type { Hono } from 'hono';
 import { z } from 'zod';
 import { privateSession } from '../../packages/channels/hub.js';
+import { ForkTurnNotFound } from '../../packages/memory/sessions.js';
 import type { Store } from '../../packages/memory/store.js';
 import type { Event, Message } from '../../packages/shared/protocol.js';
 import type { AppDependencies } from './app.js';
-import { readJson } from './http-error.js';
+import { HttpError, readJson } from './http-error.js';
 import { message, queryText, sessionName, uuid } from './validation.js';
 
 function codeBlock(text: string, language = '') {
@@ -82,6 +83,21 @@ export function registerSessions<State extends object>(app: Hono, {
     const session = store.sessions.create(id, title, privateSession(id) ? 'STRICT_LOCAL' : privacy_mode);
     broadcast({ topic: 'sessions', session: id, action: 'create' });
     return c.json(session, 201);
+  });
+  app.post('/api/sessions/:session/fork', async c => {
+    const id = sessionName.parse(c.req.param('session'));
+    const options = z.strictObject({
+      fromTurnId: uuid.optional(), title: z.string().trim().min(1).max(100).optional(),
+    }).parse(await readJson(c.req));
+    let forked;
+    try { forked = store.sessions.fork(id, options); }
+    catch (error) {
+      if (error instanceof ForkTurnNotFound) throw new HttpError(404, error.message);
+      throw error;
+    }
+    if (!forked) return c.json({ error: '会话不存在' }, 404);
+    broadcast({ topic: 'sessions', session: forked.id, action: 'create' });
+    return c.json(forked, 201);
   });
   app.patch('/api/sessions/:session', async c => {
     const id = sessionName.parse(c.req.param('session'));

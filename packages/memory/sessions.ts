@@ -1,9 +1,14 @@
+import { randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import type { Privacy, SessionSummary } from '../shared/protocol.js';
 
 export type SummaryScope = 'PUBLIC' | 'STRICT_LOCAL';
 type Checkpoint = { summary_text: string; compacted_until_seq: number };
 type SessionPatch = Partial<Pick<SessionSummary, 'title' | 'pinned' | 'archived' | 'draft_text'>>;
+
+export class ForkTurnNotFound extends Error {
+  constructor() { super('找不到要分支的回合'); }
+}
 
 export class Sessions {
   constructor(private db: Database.Database) {}
@@ -18,6 +23,46 @@ export class Sessions {
       VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING`)
       .run(id, title ?? (id === 'main' ? '主会话' : id), Number(title !== undefined), privacy, now, now);
     return this.get(id)!;
+  }
+
+  fork(sourceId: string, options?: { fromTurnId?: string; title?: string }) {
+    return this.db.transaction(() => {
+      const source = this.get(sourceId);
+      if (!source) return undefined;
+
+      let turns = this.db.prepare<[string], { id: string; privacy: Privacy; status: string }>(`
+        SELECT id,privacy,status FROM turns WHERE session=? AND status<>'running' ORDER BY rowid
+      `).all(sourceId);
+      if (options?.fromTurnId !== undefined) {
+        const index = turns.findIndex(turn => turn.id === options.fromTurnId);
+        if (index === -1) throw new ForkTurnNotFound();
+        turns = turns.slice(0, index + 1);
+      }
+
+      const id = (source.privacy_mode === 'STRICT_LOCAL' ? 'private-' : 'chat-') + randomUUID().slice(0, 12);
+      const title = (options?.title ?? `${source.title} · 分支`).trim().slice(0, 100).trimEnd();
+      const now = Date.now();
+      this.db.prepare(`INSERT INTO sessions(id,title,title_custom,privacy_mode,created_at,updated_at)
+        VALUES(?,?,1,?,?,?)`).run(id, title, source.privacy_mode, now, now);
+
+      const insertTurn = this.db.prepare(`INSERT INTO turns(id,session,privacy,status,extract_status)
+        VALUES(?,?,?,?,'skipped')`);
+      const turnIds = new Map<string, string>();
+      for (const turn of turns) {
+        const clonedId = randomUUID();
+        insertTurn.run(clonedId, id, turn.privacy, turn.status);
+        turnIds.set(turn.id, clonedId);
+      }
+      this.db.prepare(`INSERT INTO transcript(turn,kind,body,privacy,at)
+        SELECT ids.value,tr.kind,CASE WHEN tr.kind='event' THEN json_set(tr.body,'$.turn',ids.value) ELSE tr.body END,
+          tr.privacy,tr.at FROM json_each(?) ids JOIN transcript tr ON tr.turn=ids.key ORDER BY tr.seq
+      `).run(JSON.stringify(Object.fromEntries(turnIds)));
+      this.db.prepare(`UPDATE sessions SET turn_count=?, last_message_preview=COALESCE((
+        SELECT substr(json_extract(tr.body,'$.text'),1,120) FROM turns t JOIN transcript tr ON tr.turn=t.id
+        WHERE t.session=sessions.id AND tr.kind='message' AND json_extract(tr.body,'$.role') IN ('user','assistant')
+        ORDER BY tr.seq DESC LIMIT 1),'') WHERE id=?`).run(turns.length, id);
+      return this.get(id)!;
+    }).immediate();
   }
 
   list(kind: 'user' | 'system' | 'all', q: string, archived: boolean) {
