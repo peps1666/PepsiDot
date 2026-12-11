@@ -242,13 +242,14 @@ test('the command palette tracks the active option and opens a budget with token
       models: [{ provider: 'local', model: 'test-model', requests: 1, usd: 0.05,
         inputTokens: 200, outputTokens: 0, cachedTokens: 50 }],
     } }));
-    const sessionsLoaded = page.waitForResponse(res => res.url().includes('/api/sessions?kind=user') && res.ok());
+    const sessionsLoaded = page.waitForResponse(res => res.url().endsWith('/api/sessions?kind=user') && res.ok());
     await page.goto(workbench());
     await Promise.all([connected(page), sessionsLoaded]);
     await page.keyboard.press('Control+k');
     const palette = page.getByRole('dialog', { name: '命令面板' });
     const query = palette.getByRole('combobox');
     const options = palette.getByRole('option');
+    await browserExpect(palette.getByRole('option', { name: /离线对话测试/ })).toBeVisible();
     await query.press('End');
     await browserExpect(options.last()).toHaveAttribute('aria-selected', 'true');
     await query.press('Home');

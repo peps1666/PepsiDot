@@ -178,3 +178,24 @@ test('the palette forks the active session in the gateway and shows the copied t
     }
   }, { session: sourceSession });
 });
+
+test('per-turn fork copies only up to the chosen turn and slash commands navigate shell views', async () => {
+  await checkPage(async page => {
+    const firstTurn = page.locator('article.turn').first();
+    await firstTurn.getByRole('button', { name: '分支对话', exact: true }).click();
+    await browserExpect(page.getByText('已创建分支会话', { exact: true })).toBeAttached();
+    const fork = new URL(page.url()).searchParams.get('session')!;
+    expect(fork).not.toBe(sourceSession);
+    expect(gateway.store.sessions.get(fork)).toMatchObject({ title: `${sessionTitle} · 分支`, turn_count: 1 });
+    const stream = page.getByRole('region', { name: '对话记录' });
+    await browserExpect(stream.getByText(sourceTurns[0], { exact: true })).toBeVisible();
+    await browserExpect(stream.getByText(sourceTurns[1], { exact: true })).toHaveCount(0);
+
+    const input = composer(page);
+    await input.fill('/today');
+    await input.press('Enter');
+    await browserExpect(page.getByRole('region', { name: '今日一览' })).toBeVisible();
+    await page.getByRole('button', { name: '返回对话', exact: true }).click();
+    await browserExpect(input).toHaveValue('');
+  }, { session: sourceSession });
+});

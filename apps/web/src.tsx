@@ -4,6 +4,7 @@ import type { Conflict, Event, MailNotification, Mutation, Privacy, SessionSumma
 import { ChatView, scrollToTurn } from './components/chat-view.js';
 import { ChroniclePanel } from './components/chronicle-panel.js';
 import { CommandPalette, type Command } from './components/command-palette.js';
+import type { SlashCommand } from './components/composer-slash.js';
 import { composerLimit } from './components/composer-workspace.js';
 import type { DotOrbState } from './components/dot-orb.js';
 import { HistoryRail } from './components/history-rail.js';
@@ -609,25 +610,61 @@ function App() {
       setView({ kind: 'chat' });
     });
   };
-  const forkSession = (turnId?: string) => navigate(() => {
-    const source = activeSession.current;
-    setNotice('');
-    void optionalApi<SessionSummary>(`/api/sessions/${encodeURIComponent(source)}/fork`, 'POST', { fromTurnId: turnId })
-      .then(fork => {
-        setRevision(value => value + 1);
-        if (activeSession.current !== source) return;
-        navigate(() => {
-          switchSession(fork.id);
-          closeRailOnNarrowScreen();
-          setAnnouncement('已创建分支会话');
-        });
-      }).catch(error => { if (activeSession.current === source) report(error); });
+  const forkSession = (turnId?: string): Promise<void> => new Promise<void>(resolve => {
+    navigate(() => {
+      const source = activeSession.current;
+      setNotice('');
+      void optionalApi<SessionSummary>(`/api/sessions/${encodeURIComponent(source)}/fork`, 'POST', { fromTurnId: turnId })
+        .then(fork => {
+          setRevision(value => value + 1);
+          if (activeSession.current !== source) return;
+          navigate(() => {
+            switchSession(fork.id);
+            closeRailOnNarrowScreen();
+            setAnnouncement('已创建分支会话');
+          });
+        })
+        .catch(error => { if (activeSession.current === source) report(error); })
+        .finally(resolve);
+    });
   });
   const rememberContent = async (text: string) => {
+    const distilled = text.trim().slice(0, 2000).replace(/[\uD800-\uDBFF]$/, '');
     await api('/api/memories', 'POST', {
-      content: text, kind: 'fact', importance: 0.5, privacy_level: restricted ? 'STRICT_LOCAL' : 'STANDARD',
+      content: distilled,
+      kind: 'fact',
+      importance: 0.6,
+      privacy_level: privateLane || strict || privacy === 'STRICT_LOCAL'
+        ? 'STRICT_LOCAL'
+        : privacy === 'SENSITIVE' ? 'SENSITIVE' : 'STANDARD',
     });
     setAnnouncement('已保存到记忆宫殿');
+  };
+  const handleSlashCommand = async (command: SlashCommand, argument: string): Promise<boolean> => {
+    switch (command) {
+      case 'remember':
+        if (!argument) return false;
+        await rememberContent(argument);
+        return true;
+      case 'today':
+        goTo({ kind: 'today' });
+        return true;
+      case 'chronicle':
+        goTo({ kind: 'chronicle' });
+        return true;
+      case 'private':
+        if (!privateLane) setStrict(value => !value);
+        return true;
+      case 'focus':
+        toggleFocus();
+        return true;
+      case 'stop':
+        if (!busy) return false;
+        await api(session + '/cancel', 'POST');
+        return true;
+      default:
+        return false;
+    }
   };
   const openWorkspace = () => { setMenuOpen(false); setWorkspaceOpen(true); };
   const referenceFile = (path: string) => {
@@ -837,6 +874,9 @@ function App() {
                 filter={filter}
                 clearFilter={() => setFilter('')}
                 onSend={(event, action) => void send(event, action)}
+                onRemember={rememberContent}
+                onFork={forkSession}
+                onSlashCommand={handleSlashCommand}
                 onCancel={() => void api(session + '/cancel', 'POST').catch(report)}
                 onUndo={undo}
                 onReviewTicket={setTicketId}
