@@ -137,6 +137,36 @@
 }
 
 /* Memory Palace */
+.memory-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.65rem 1rem;
+}
+
+.memory-lenses { flex-basis: 100%; }
+
+.memory-lenses .chip {
+  gap: 0.35rem;
+  min-height: 34px;
+}
+
+.memory-lens-count {
+  min-width: 1.35rem;
+  padding-inline: 0.25rem;
+  border-radius: 999px;
+  background: var(--neutral-bg);
+  color: var(--ink-secondary);
+  font-size: 0.72rem;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+.chip-active .memory-lens-count {
+  background: var(--accent-soft-border);
+  color: var(--accent-ink);
+}
+
 .memory-form {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -167,6 +197,15 @@
   box-shadow: var(--shadow-sm);
 }
 
+.memory-list li[data-memory-kind] {
+  border-inline-start: 3px solid var(--memory-kind-border, var(--accent-soft-border));
+}
+
+.memory-list li[data-memory-kind="preference"] { --memory-kind-border: var(--amber-border); }
+.memory-list li[data-memory-kind="person"] { --memory-kind-border: var(--red-border); }
+.memory-list li[data-memory-kind="episode"] { --memory-kind-border: var(--blue-border); }
+.memory-list li[data-memory-kind="todo_context"] { --memory-kind-border: var(--green-border); }
+
 .memory-list p {
   margin: 0 0 0.7rem;
   white-space: pre-wrap;
@@ -195,6 +234,25 @@
 }
 
 .memory-actions button .icon { width: 14px; height: 14px; }
+
+.memory-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem 0.65rem;
+}
+
+.memory-importance {
+  padding: 0.12rem 0.4rem;
+  border-radius: var(--radius-sm);
+  background: var(--neutral-bg);
+}
+
+.memory-actions .memory-discuss {
+  color: var(--accent-ink);
+  border-color: var(--accent-soft-border);
+  background: var(--accent-soft);
+}
 
 .panel-empty {
   margin: 0;
@@ -640,7 +698,6 @@ button.local-notice-toggle {
 
 .profile-editor:focus-within { outline: 2px solid var(--accent); outline-offset: -2px; }
 
-.memory-meta { display: block; color: var(--ink-muted); }
 .memory-stats { display: flex; flex-wrap: wrap; gap: 0.4rem 1rem; color: var(--ink-muted); font-size: 0.8rem; margin-block: 0 1rem; }
 .trace-search { max-width: 28rem; margin-block: 0.5rem 1rem; }
 

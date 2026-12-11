@@ -37,8 +37,13 @@ type MemoryStats = {
   embeddingModel: string | null;
 };
 const privacy = { PUBLIC: '公开', STANDARD: '标准', SENSITIVE: '敏感', STRICT_LOCAL: '仅本地' };
+type KindFilter = 'all' | MemoryKind;
+type PrivacyFilter = 'all' | MemoryDraft['privacy_level'];
+const kindLenses = Object.entries({ all: '全部', ...kinds }) as [KindFilter, string][];
+const privacyLenses = Object.entries({ all: '全部隐私', ...privacy }) as [PrivacyFilter, string][];
+const updatedAtFormat = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' });
 
-export function MemoryPanel({ api }: { api: Api }) {
+export function MemoryPanel({ api, onDiscuss }: { api: Api; onDiscuss?: (memory: MemoryRecord) => void }) {
   const [runs, setRuns] = useState<Run[]>([]);
   const [entries, setEntries] = useState<MemoryRecord[]>([]);
   const [matches, setMatches] = useState<MemoryRecord[]>([]);
@@ -46,7 +51,8 @@ export function MemoryPanel({ api }: { api: Api }) {
   const [showSuperseded, setShowSuperseded] = useState(false);
   const [query, setQuery] = useState('');
   const [searching, setSearching] = useState(false);
-  const [kindFilter, setKindFilter] = useState<'all' | MemoryKind>('all');
+  const [kindFilter, setKindFilter] = useState<KindFilter>('all');
+  const [privacyFilter, setPrivacyFilter] = useState<PrivacyFilter>('all');
   const [draft, setDraft] = useState<MemoryDraft & { id?: string }>();
   const [error, setError] = useState('');
   const route = '/api/memories';
@@ -164,12 +170,20 @@ export function MemoryPanel({ api }: { api: Api }) {
   };
 
   const term = query.trim().toLowerCase();
-  const activeEntries = (term ? matches : entries).filter(entry => entry.status === 'active');
+  const activeEntries = entries.filter(entry => entry.status === 'active');
+  const kindCounts: Partial<Record<MemoryKind, number>> = {};
+  for (const entry of activeEntries) {
+    kindCounts[entry.kind] = (kindCounts[entry.kind] ?? 0) + 1;
+  }
+  const activeMatches = term ? matches.filter(entry => entry.status === 'active') : activeEntries;
   const superseded = entries.filter(entry => entry.status === 'superseded');
   const displayed = showSuperseded
-    ? [...activeEntries, ...superseded.filter(entry => !term || entry.content.toLowerCase().includes(term))]
-    : activeEntries;
-  const visibleEntries = displayed.filter(entry => kindFilter === 'all' || entry.kind === kindFilter);
+    ? [...activeMatches, ...superseded.filter(entry => !term || entry.content.toLowerCase().includes(term))]
+    : activeMatches;
+  const visibleEntries = displayed.filter(entry =>
+    (kindFilter === 'all' || entry.kind === kindFilter) &&
+    (privacyFilter === 'all' || entry.privacy_level === privacyFilter),
+  );
 
   return (
     <div className="page-scroll">
@@ -183,7 +197,7 @@ export function MemoryPanel({ api }: { api: Api }) {
         {consolidationStatus && <p className="muted" role="status">{consolidationStatus}</p>}
 
         <div className="memory-stats" aria-label="记忆统计">
-          <span>共 {stats?.active ?? entries.filter(entry => entry.status === 'active').length} 条活跃记忆</span>
+          <span>共 {stats?.active ?? activeEntries.length} 条活跃记忆</span>
           <span>已替代 {stats?.superseded ?? superseded.length}</span>
           <span>已归档 {stats?.archived ?? entries.filter(entry => entry.status === 'archived').length}</span>
           {stats && <>
@@ -220,18 +234,9 @@ export function MemoryPanel({ api }: { api: Api }) {
         </div>
 
         {searching && <p className="muted memory-search-status" role="status">正在更新搜索结果…</p>}
-        <div className="filter-chips" role="group" aria-label="按类型筛选">
-          <button
-            type="button"
-            className={`chip${kindFilter === 'all' ? ' chip-active' : ''}`}
-            aria-pressed={kindFilter === 'all'}
-            onClick={() => setKindFilter('all')}
-          >
-            全部 ({activeEntries.length})
-          </button>
-          {(Object.entries(kinds) as [MemoryKind, string][]).map(([key, label]) => {
-            const count = activeEntries.filter(item => item.kind === key).length;
-            return (
+        <div className="memory-filters">
+          <div className="filter-chips memory-lenses" role="group" aria-label="按类型筛选">
+            {kindLenses.map(([key, label]) => (
               <button
                 key={key}
                 type="button"
@@ -240,12 +245,29 @@ export function MemoryPanel({ api }: { api: Api }) {
                 onClick={() => setKindFilter(key)}
               >
                 {label}
-                {count > 0 ? ` (${count})` : ''}
+                <span className="memory-lens-count" aria-hidden="true">
+                  {key === 'all' ? activeEntries.length : (kindCounts[key] ?? 0)}
+                </span>
               </button>
-            );
-          })}
-          <button type="button" className={`chip${showSuperseded ? ' chip-active' : ''}`} aria-pressed={showSuperseded}
-            onClick={() => setShowSuperseded(show => !show)}>显示已替代</button>
+            ))}
+          </div>
+          <div className="filter-chips" role="group" aria-label="按隐私筛选">
+            {privacyLenses.map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                className={`chip${privacyFilter === key ? ' chip-active' : ''}`}
+                aria-pressed={privacyFilter === key}
+                onClick={() => setPrivacyFilter(key)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          <div className="filter-chips">
+            <button type="button" className={`chip${showSuperseded ? ' chip-active' : ''}`} aria-pressed={showSuperseded}
+              onClick={() => setShowSuperseded(show => !show)}>显示已替代</button>
+          </div>
         </div>
 
         {(error || listError || runError) && (
@@ -321,17 +343,26 @@ export function MemoryPanel({ api }: { api: Api }) {
         <ul className="memory-list">
           {visibleEntries.map(entry => {
             const isPrivate = entry.privacy_level === 'STRICT_LOCAL' || entry.privacy_level === 'SENSITIVE';
+            const updatedAt = new Date(entry.updated_at);
             return (
-              <li key={entry.id}>
+              <li key={entry.id} data-memory-kind={entry.kind}>
                 <p>{entry.content}</p>
-                  <small className="memory-meta">重要度 {Math.round(entry.importance * 100)}% · 更新于 <time dateTime={new Date(entry.updated_at).toISOString()}>{new Date(entry.updated_at).toLocaleString('zh-CN')}</time></small>
                 <div className="memory-actions">
-                  <small className={`pill ${isPrivate ? 'vault' : 'neutral'}`}>
-                    {isPrivate && <Icon name="lock" />}
-                    {kinds[entry.kind]} · {privacy[entry.privacy_level]}
-                    {entry.status === 'superseded' ? ' · 已被替代' : ''}
-                  </small>
+                  <div className="memory-meta">
+                    <small className={`pill ${isPrivate ? 'vault' : 'neutral'}`}>
+                      {isPrivate && <Icon name="lock" />}
+                      {kinds[entry.kind]} · {privacy[entry.privacy_level]}
+                      {entry.status === 'superseded' ? ' · 已被替代' : ''}
+                    </small>
+                    <small className="memory-importance">重要度 {Math.round(entry.importance * 100)}%</small>
+                    <small>更新于 <time dateTime={updatedAt.toISOString()}>{updatedAtFormat.format(updatedAt)}</time></small>
+                  </div>
                   <div className="row-actions">
+                    {onDiscuss && entry.status === 'active' && (
+                      <button type="button" className="memory-discuss" aria-label="围绕此记忆聊聊" onClick={() => onDiscuss(entry)}>
+                        聊聊
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() =>
