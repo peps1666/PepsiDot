@@ -2,8 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } fro
 import { createRoot } from 'react-dom/client';
 import type { Conflict, Event, MailNotification, Mutation, Privacy, SessionSummary, Ticket } from '../../packages/shared/protocol.js';
 import { ChatView, scrollToTurn } from './components/chat-view.js';
+import { ChroniclePanel } from './components/chronicle-panel.js';
 import { CommandPalette, type Command } from './components/command-palette.js';
 import { composerLimit } from './components/composer-workspace.js';
+import type { DotOrbState } from './components/dot-orb.js';
 import { HistoryRail } from './components/history-rail.js';
 import { Modal } from './components/modal.js';
 import { NewSessionDialog } from './components/new-session-dialog.js';
@@ -11,6 +13,7 @@ import { ProfileView } from './components/profile-view.js';
 import { Sidebar, type Theme, type View } from './components/sidebar.js';
 import { ShortcutsModal } from './components/shortcuts-modal.js';
 import { SystemPanel } from './components/system-panel.js';
+import { TodayPulse } from './components/today-pulse.js';
 import { WorkspaceDrawer } from './components/workspace-drawer.js';
 import { Icon, type IconName } from './icons.js';
 import { AppsPanel, MailDetails, type MailDigest } from './apps-panel.js';
@@ -29,7 +32,9 @@ type PendingApproval = { id: string; session: string; pendingCount: number; expi
 type GatewayMessage = Parameters<Parameters<typeof useGatewayWs>[1]>[0];
 type SyncFrame = Parameters<NonNullable<NonNullable<Parameters<typeof useGatewayWs>[2]>['onSync']>>[0];
 const mailSeenKey = 'pepsidot-mail-seen-at';
+const focusModeKey = 'pepsidot-focus-mode';
 const viewCommands = [
+  ['今日脉搏', 'today', 'today pulse'], ['时间轴', 'chronicle', 'chronicle timeline'],
   ['已连接应用', 'apps', 'apps mail'], ['记忆宫殿', 'memory', 'memory'],
   ['定时任务', 'schedule', 'schedule jobs cron'], ['Trace 与费用', 'trace', 'trace cost'],
   ['技能库', 'skills', 'skills'],
@@ -42,6 +47,7 @@ function getInitialTheme(): Theme {
 
 function App() {
   const [theme, setTheme] = useState<Theme>(getInitialTheme);
+  const [focusMode, setFocusMode] = useState(() => storage.get(focusModeKey) === 'true');
   const [menuOpen, setMenuOpen] = useState(false);
   const [view, setView] = useState<View>({ kind: 'chat' });
   const [sessionKey, setSessionKey] = useState(() => {
@@ -77,6 +83,8 @@ function App() {
   });
   const railToggle = useRef<HTMLButtonElement>(null);
   const railWrap = useRef<HTMLDivElement>(null);
+  const railOpen = rail && !focusMode;
+  const focusToggle = useRef<HTMLButtonElement>(null);
   const scheduledDraft = useRef<{ key: string; text: string; timer: ReturnType<typeof setTimeout> } | undefined>(undefined);
   const pendingDrafts = useRef(new Map<string, Promise<unknown>>());
   const [newSessionMode, setNewSessionMode] = useState<'normal' | 'private'>();
@@ -104,6 +112,13 @@ function App() {
     else change();
   };
   const goTo = (next: View) => navigate(() => { setView(next); setTraceTurn(undefined); setMenuOpen(false); });
+  const toggleFocus = useCallback(() => {
+    if (document.activeElement?.closest('.sidebar, .history-rail-wrap, .mobile-menu-btn, .history-toggle')) {
+      focusToggle.current?.focus();
+    }
+    setFocusMode(enabled => !enabled);
+    setMenuOpen(false);
+  }, []);
   const [filter, setFilter] = useState(() => new URLSearchParams(location.search).get('q') ?? '');
   const [searchResult, setSearchResult] = useState<{ query: string; page: HistoryPage }>();
   const [searching, setSearching] = useState(false);
@@ -167,6 +182,10 @@ function App() {
     const meta = document.querySelector('meta[name="theme-color"]');
     if (meta) meta.setAttribute('content', theme === 'dark' ? '#0b0f17' : '#f8f9fc');
   }, [theme]);
+
+  useEffect(() => {
+    storage.set(focusModeKey, String(focusMode));
+  }, [focusMode]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -353,6 +372,11 @@ function App() {
         return;
       }
       if (dialogOpen) return;
+      if (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && event.key.toLowerCase() === 'f') {
+        event.preventDefault();
+        if (!event.repeat) toggleFocus();
+        return;
+      }
       if (event.key === '?' && !event.ctrlKey && !event.metaKey && !event.altKey &&
         !(event.target instanceof Element && event.target.closest('input, textarea, select, [contenteditable]'))) {
         event.preventDefault();
@@ -363,14 +387,14 @@ function App() {
       if (menuOpen) {
         setMenuOpen(false);
         document.querySelector<HTMLButtonElement>('.mobile-menu-btn')?.focus();
-      } else if (rail && view.kind === 'chat' && !matchMedia('(min-width: 1100px)').matches) {
+      } else if (railOpen && view.kind === 'chat' && !matchMedia('(min-width: 1100px)').matches) {
         toggleRail(false);
         railToggle.current?.focus();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [menuOpen, rail, view.kind, paletteOpen]);
+  }, [menuOpen, railOpen, view.kind, paletteOpen, toggleFocus]);
 
   const report = useCallback((error: unknown) => setNotice(errorMessage(error)), []);
 
@@ -386,6 +410,8 @@ function App() {
   const busy = pending || hasRunningTurn;
   const openTicket = ticketId ? tickets[ticketId] : undefined;
   const restricted = privateLane || strict || privacy === 'STRICT_LOCAL' || privacy === 'SENSITIVE';
+  const orbState: DotOrbState = !connected ? 'offline' : restricted ? 'vault'
+    : hasRunningTurn ? 'streaming' : pending ? 'thinking' : 'idle';
   const privacyLabel = privateLane
     ? '私密会话'
     : privacy === 'STRICT_LOCAL'
@@ -569,6 +595,40 @@ function App() {
 
   const toggleTheme = () => setTheme(current => current === 'dark' ? 'light' : 'dark');
   const selectSession = (key: string) => navigate(() => switchSession(key));
+  const discuss = (prompt: string, localOnly = false) => {
+    navigate(() => {
+      const text = draft ? `${draft}\n\n${prompt}` : prompt;
+      if (text.length > composerLimit) {
+        report('草稿空间不足，无法插入此内容。');
+        return;
+      }
+      updateDraft(text);
+      if (localOnly) setStrict(true);
+      setFilter('');
+      setMenuOpen(false);
+      setView({ kind: 'chat' });
+    });
+  };
+  const forkSession = (turnId?: string) => navigate(() => {
+    const source = activeSession.current;
+    setNotice('');
+    void optionalApi<SessionSummary>(`/api/sessions/${encodeURIComponent(source)}/fork`, 'POST', { fromTurnId: turnId })
+      .then(fork => {
+        setRevision(value => value + 1);
+        if (activeSession.current !== source) return;
+        navigate(() => {
+          switchSession(fork.id);
+          closeRailOnNarrowScreen();
+          setAnnouncement('已创建分支会话');
+        });
+      }).catch(error => { if (activeSession.current === source) report(error); });
+  });
+  const rememberContent = async (text: string) => {
+    await api('/api/memories', 'POST', {
+      content: text, kind: 'fact', importance: 0.5, privacy_level: restricted ? 'STRICT_LOCAL' : 'STANDARD',
+    });
+    setAnnouncement('已保存到记忆宫殿');
+  };
   const openWorkspace = () => { setMenuOpen(false); setWorkspaceOpen(true); };
   const referenceFile = (path: string) => {
     const fence = '`'.repeat(Math.max(0, ...Array.from(path.matchAll(/`+/g), match => match[0].length)) + 1);
@@ -614,6 +674,8 @@ function App() {
     { id: 'new', label: '新建会话', keywords: 'new session', run: newSession },
     { id: 'private', label: '新建私密会话', keywords: 'private', run: () => { setNewSessionMode('private'); setMenuOpen(false); } },
     { id: 'theme', label: theme === 'dark' ? '切换浅色主题' : '切换深色主题', keywords: 'theme', run: toggleTheme },
+    { id: 'focus', label: focusMode ? '退出专注伴侣模式' : '专注伴侣模式', keywords: 'focus alt f', run: toggleFocus },
+    { id: 'fork', label: '从当前会话创建分支', keywords: 'fork branch session', run: () => forkSession() },
     { id: 'history', label: '切换对话记录栏', keywords: 'history', run: () => navigate(() => {
       setView({ kind: 'chat' }); setMenuOpen(false); toggleRail(!rail);
     }) },
@@ -635,6 +697,8 @@ function App() {
       : view.kind === 'schedule'
         ? { title: '定时任务', subtitle: '周期任务、补偿策略与本地通知', icon: 'clock' }
         : view.kind === 'system' ? { title: '系统诊断', subtitle: '网关配置、运行状态与日志', icon: 'shield' }
+        : view.kind === 'today' ? { title: '今日脉搏', subtitle: '', icon: 'sparkles' }
+        : view.kind === 'chronicle' ? { title: '时间轴', subtitle: '', icon: 'clock' }
         : view.kind === 'trace'
           ? { title: 'Trace 与费用', subtitle: '预算额度、模型明细与脱敏回合回放', icon: 'trace' }
           : view.kind === 'profile'
@@ -648,9 +712,11 @@ function App() {
               };
 
   return (
-    <div className="shell" data-restricted={restricted} data-menu-open={menuOpen}>
+    <div className="shell" data-restricted={restricted} data-menu-open={menuOpen} data-focus-mode={focusMode}>
       <Sidebar
         theme={theme}
+        orbState={orbState}
+        focusMode={focusMode}
         view={view}
         sessionKey={sessionKey}
         sessionInfo={sessionInfo}
@@ -687,12 +753,16 @@ function App() {
             </span>
             <div className="topbar-title-group">
               <h1 title={headerMeta.title}>{headerMeta.title}</h1>
-              <span className="topbar-subtitle">{headerMeta.subtitle}</span>
+              {headerMeta.subtitle && <span className="topbar-subtitle">{headerMeta.subtitle}</span>}
             </div>
           </div>
           <div className="topbar-right">
             <button type="button" className="icon-button" aria-label="打开命令面板" title="命令面板（Ctrl/Cmd+K）"
               aria-keyshortcuts="Control+k Meta+k" onClick={() => setPaletteOpen(true)}><Icon name="search" /></button>
+            <button ref={focusToggle} type="button" className="btn-sm ghost focus-toggle" aria-label="切换专注模式"
+              aria-pressed={focusMode} aria-keyshortcuts="Alt+F" onClick={toggleFocus}>
+              {focusMode ? '退出专注' : '专注'}
+            </button>
             {view.kind === 'chat' && <button ref={railToggle} className="btn-sm ghost history-toggle" type="button" aria-expanded={rail} aria-controls="history-panel" onClick={() => toggleRail(!rail)}>
               <Icon name="panelRight" />
               对话记录
@@ -774,11 +844,19 @@ function App() {
               />
             </div>
         </div>
-        {view.kind !== 'chat' && <div className="workspace-view" key={view.kind === 'profile' ? view.name : view.kind}>
+        {view.kind !== 'chat' && <div className={`workspace-view${view.kind === 'today' || view.kind === 'chronicle' ? ' companion-view' : ''}`}
+          key={view.kind === 'profile' ? view.name : view.kind}>
           {view.kind === 'apps' && <AppsPanel api={api} revision={mailRevision} appsRevision={appsRevision} onFollow={followMail}
             desktop={desktop} onDesktop={() => void toggleDesktop()} />}
           {view.kind === 'system' && <SystemPanel />}
-          {view.kind === 'memory' && <MemoryPanel api={api} />}
+          {view.kind === 'today' && <TodayPulse orbState={orbState} onPrompt={discuss}
+            onSelectSession={selectSession} onFollowMail={followMail} onOpenView={kind => goTo({ kind })} />}
+          {view.kind === 'chronicle' && <ChroniclePanel onDiscuss={discuss}
+            onSelectSession={selectSession} onFollowMail={followMail} />}
+          {view.kind === 'memory' && <MemoryPanel api={api} onDiscuss={memory => discuss(
+            `围绕这条记忆聊一聊：${memory.content}`,
+            memory.privacy_level === 'STRICT_LOCAL' || memory.privacy_level === 'SENSITIVE',
+          )} />}
           {view.kind === 'skills' && <SkillsPanel onDirtyChange={dirty => { skillsDirty.current = dirty; }} onUse={name => {
             updateDraft(`请启用技能 ${name} 并协助处理：${draft ? '\n' + draft : ''}`);
             goTo({ kind: 'chat' });
@@ -792,12 +870,12 @@ function App() {
           )}
         </div>}
         {view.kind === 'chat' && <>
-          <button className="history-backdrop" data-open={rail} inert={!rail} type="button" aria-label="关闭历史抽屉" onClick={() => {
+          <button className="history-backdrop" data-open={railOpen} inert={!railOpen} type="button" aria-label="关闭历史抽屉" onClick={() => {
             toggleRail(false);
             railToggle.current?.focus();
           }} />
-          <div className="history-rail-wrap" id="history-panel" data-open={rail} inert={!rail} ref={railWrap}>
-            <HistoryRail api={api} open={rail} active={sessionKey} revision={revision} onSelect={key => {
+          <div className="history-rail-wrap" id="history-panel" data-open={railOpen} inert={!railOpen} ref={railWrap}>
+            <HistoryRail api={api} open={railOpen} active={sessionKey} revision={revision} onSelect={key => {
               switchSession(key);
               closeRailOnNarrowScreen();
             }} onNew={newSession} onClose={() => toggleRail(false)} onJump={jumpTo} onChange={refreshSessions} onPurge={purgeSession} />
